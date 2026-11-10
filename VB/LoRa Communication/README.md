@@ -10,9 +10,9 @@ This table gives an overview of the variants and versions.
 The device identifier (DS-xx-xx-xx) can be found on the device label.
 The production batch can be found in the serial number (LD 01 20 **AA** 00001).
 
-|                                                 | DS-LD-01-xx with DS-VB-01-xx for all firmware versions | DS-LD-01-03 with DS-VB-01-03 production batch AD and higher | DS-LD-02-00 with DS-VB-02-00 from production batch AA until and including batch AD | DS-LD-02-00 with DS-VB-02-00 from production batch AF and DS-LD-xx-xx with DS-VB-xx-xx after firmware update | DS-LD-02-00 with DS-VB-02-00 from production batch AG and DS-LD-xx-xx with DS-VB-xx-xx after firmware update |
+|                                                 | DS-LD-01-xx with DS-VB-01-xx for all firmware versions | DS-LD-01-03 with DS-VB-01-03 production batch AD and higher | DS-LD-02-00/DS-VB-02-00 production batch AA-AD | DS-LD-02-00/DS-VB-02-00 production batch AF and DS-LD-xx-xx with DS-VB-xx-xx after firmware update | DS-LD-02-00 with DS-VB-02-00 from production batch AG and DS-LD-xx-xx with DS-VB-xx-xx after firmware update |
 | ----------------------------------------------- | ------------------------------------------------------ | ------------------------------------------------------      | ------------------------------------------------------ | ------------------------------------------------------ | ------------------------------------------------------ |
-| Protocol version| [2](./Protocol%20v2/) | [3](./Protocol%20v3/) | [3](./Protocol%20v3/) | [4](./Protocol%20v4/) | [4](./Protocol%20v4.1/) |
+| Protocol version| [2](./Protocol%20v2/) | [3](./Protocol%20v3/) | [3](./Protocol%20v3/) | [4](./Protocol%20v4/) | [4.1](./Protocol%20v4.1/) |
 | NEON Configurator                               | [link](https://neon-configurator.twtg.io/neon/vb/v2/)  | [link](https://neon-configurator.twtg.io/neon/vb/v3/)       | [link](https://neon-configurator.twtg.io/neon/vb/v3/)  | [link](https://neon-configurator.twtg.io/neon/vb/v4/)  | [link](https://neon-configurator.twtg.io/neon/vb/v4.1/)  |
 | LoRaWAN MAC (Layer-2) specification             | 1.0.2 | 1.0.4 | 1.0.4 | 1.0.4 | 1.0.4 |
 | LoRaWAN regional parameters (PHY) specification | 1.0.2revB | RP2-1.0.1 | RP2-1.0.1 | RP2-1.0.3 | RP2-1.0.3 |
