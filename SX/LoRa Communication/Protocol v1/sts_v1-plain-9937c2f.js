@@ -385,10 +385,16 @@ function decodeShortTimestamp(context, cursor, recvTime) {
     var msgMinutes = wrapBase + shortTimestamp;
     return new Date(msgMinutes * 60 * 1000).toISOString();
 }
-function decodeTimestamp(context, cursor, 
-// eslint-disable-next-line @typescript-eslint/no-unused-vars
-recvTime) {
-    return new Date(cursor.readBits(32) * 1000).toISOString();
+function decodeTimestamp(context, cursor, recvTime) {
+    var timestamp = cursor.readBits(32);
+    var minutesWrap = 0xffffffff; // 32 bit minus 1, the last value is used to indicate no valid time
+    if (timestamp === minutesWrap) {
+        // no valid time, use the receive time instead
+        return recvTime.toISOString();
+    }
+    else {
+        return new Date(timestamp * 1000).toISOString();
+    }
 }
 function encodeTimestamp(cursor, value) {
     if (typeof value !== 'string') {
@@ -442,6 +448,51 @@ function fillArray(arr, value) {
     for (var i = 0; i < arr.length; i++) {
         arr[i] = value;
     }
+}
+/**
+ * Reads a cron field, where bit x is set when value x is selected
+ *
+ * The encoder writes the highest value first. The minutes field holds 60 bits, more than a
+ * single read can represent, so this reads one bit at a time.
+ *
+ * @param {ReadCursor} cursor Instance of ReadCursor containing the received message
+ * @param {Number} count The number of values the field can select
+ * @returns one entry per value, 1 when the value is selected
+ */
+function readCronBits(cursor, count) {
+    var bits = Array(count);
+    for (var i = count - 1; i >= 0; i--) {
+        bits[i] = cursor.readBits(1);
+    }
+    return bits;
+}
+/**
+ * Converts a cron field into the shortest cron string that selects the same values
+ *
+ * @param bits one entry per value, 1 when the value is selected
+ * @param fieldName The name of the field, used in the error message
+ * @returns `*` when every value is selected, otherwise values and ranges such as `0,15-17`
+ */
+function cronStringFromBits(bits, fieldName) {
+    var parts = [];
+    var runStart = -1;
+    for (var i = 0; i <= bits.length; i++) {
+        var isSelected = i < bits.length && bits[i] === 1;
+        if (isSelected && runStart < 0) {
+            runStart = i;
+        }
+        else if (!isSelected && runStart >= 0) {
+            parts.push(runStart === i - 1 ? "".concat(runStart) : "".concat(runStart, "-").concat(i - 1));
+            runStart = -1;
+        }
+    }
+    if (parts.length === 0) {
+        throw new Error("Invalid cron ".concat(fieldName, ": no value is selected"));
+    }
+    if (parts.length === 1 && parts[0] === "0-".concat(bits.length - 1)) {
+        return '*';
+    }
+    return parts.join(',');
 }
 /**
  * Converts a cron string value for the week days into a number where bit x corresponds to day x of the week
@@ -587,6 +638,25 @@ function encodeCronMinutes(cursor, value) {
     }
 }
 /**
+ * Reads a cron string representing minutes, hours, and week days.
+ *
+ * This reads every field before it converts the first one. The cursor then advances over the
+ * complete cron even when a field selects no value.
+ *
+ * @param {ReadCursor} cursor Instance of ReadCursor containing the received message
+ * @returns a cron string such as: '0 1 * * 2'
+ */
+function decodeCron(cursor) {
+    var minutes = readCronBits(cursor, 60);
+    var hours = readCronBits(cursor, 24);
+    var weekDays = readCronBits(cursor, 7);
+    return (cronStringFromBits(minutes, 'minutes') +
+        ' ' +
+        cronStringFromBits(hours, 'hours') +
+        ' * * ' +
+        cronStringFromBits(weekDays, 'week days'));
+}
+/**
  * Encodes a cron string representing minutes, hours, and week days.
  *
  * @param {string} value a cron string such as: '0 1 * * 2'
@@ -609,24 +679,209 @@ function encodeCron(cursor, value) {
     encodeCronHours(cursor, matches[1]);
     encodeCronWeekDays(cursor, matches[4]);
 }
+var PERIOD_V0_BITS = 15;
+var PERIOD_BITS = 20;
+var START_MAX = Math.pow(2, 32) - 1;
+// A start must be an ISO 8601 date, with an optional time. `Date.parse` on its own accepts far
+// less than a date, eg `1` is a valid date to it, which would turn a mistyped timing into a valid
+// schedule instead of an error. A time needs an explicit offset, because a time without one is
+// read as local time, which encodes the same input to different bytes depending on the machine
+// that runs the codec. A date without a time is read as UTC.
+var START_PATTERN = /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2}))?$/;
 /**
- * Writes a 92 bit timing value to the message
+ * Tells a start/period string apart from a cron expression
+ *
+ * A cron always consists of 5 space separated fields, so a string that holds no space is never a
+ * cron. A cron field can hold a `/` of its own (a step, eg `*\/5 * * * *`), which is why the space
+ * decides and not the `/`.
+ *
+ * @param {string} value The timing string to classify
+ * @returns {boolean} true when the value is a start/period rather than a cron
+ */
+function isStartAndPeriod(value) {
+    return value.indexOf('/') !== -1 && value.indexOf(' ') === -1;
+}
+/**
+ * Tells whether the date of a start names a day that exists
+ *
+ * `Date.parse` rolls a day that does not exist into the next month, so `2026-02-29` would silently
+ * encode as 1 March. The date is therefore built again from its own digits and compared with what
+ * was written. Only the date is checked, because a time with a UTC offset moves the day on purpose.
+ *
+ * @param {string} start The start of a timing value, which passed START_PATTERN
+ * @returns {boolean} true when the date names a real day
+ */
+function isRealCalendarDate(start) {
+    var fields = start.slice(0, 10).split('-');
+    var year = Number(fields[0]);
+    var month = Number(fields[1]);
+    var day = Number(fields[2]);
+    var rebuilt = new Date(Date.UTC(year, month - 1, day));
+    return (rebuilt.getUTCFullYear() === year &&
+        rebuilt.getUTCMonth() === month - 1 &&
+        rebuilt.getUTCDate() === day);
+}
+/**
+ * Writes the period of a timing value
+ *
+ * @param {WriteCursor} cursor Instance of WriteCursor to write the message
+ * @param {number} value The period in minutes
+ * @param {number} bits The width of the period field, which differs between the timing versions
+ */
+function encodePeriod(cursor, value, bits) {
+    if (!isFinite(value) || Math.floor(value) !== value) {
+        throw new Error("Invalid period value: ".concat(value, ", must be an integer"));
+    }
+    if (value < 0 || value > Math.pow(2, bits) - 1) {
+        throw new Error("Value ".concat(value, " cannot be represented with ").concat(bits, " bits."));
+    }
+    cursor.writeBits(value, bits);
+}
+/**
+ * Reads a 92 bit timing v0 value from the message
+ *
+ * @param {ReadCursor} cursor Instance of ReadCursor containing the received message
+ * @returns a cron expression or the period in minutes
+ */
+function decodeTimingV0(context, cursor, 
+// eslint-disable-next-line @typescript-eslint/no-unused-vars
+recvTime) {
+    var isCron = cursor.readBits(1) === 1;
+    if (isCron) {
+        return decodeCron(cursor);
+    }
+    var period = cursor.readBits(PERIOD_V0_BITS);
+    // The 76 remaining bits are reserved. Read them in the chunks encodeTimingV0 writes.
+    cursor.readBits(32);
+    cursor.readBits(32);
+    cursor.readBits(12);
+    return period;
+}
+/**
+ * Writes a 92 bit timing v0 value to the message
+ *
+ * Encoded as either:
+ * - cron, if the value is a string:
+ *   | 1 | 91bits cron |
+ * - period, if the value is a number:
+ *   | 0 | 15bit period in minutes | 76bits rfu (0) |
  *
  * @param {WriteCursor} cursor Instance of WriteCursor to write the message
  * @param {Number} value The timing to write, either a cron expression or a number
  */
-function encodeTiming(cursor, value) {
+function encodeTimingV0(cursor, value) {
     if (typeof value === 'number' ||
         (typeof value === 'string' && !isNaN(value))) {
-        value = Number(value);
-        if (!isFinite(value) || Math.floor(value) !== value) {
-            throw new Error("Invalid period value: ".concat(value, ", must be an integer"));
-        }
         cursor.writeBits(0, 1);
-        cursor.writeBits(value, 15);
+        encodePeriod(cursor, Number(value), PERIOD_V0_BITS);
         cursor.writeBits(0, 32);
         cursor.writeBits(0, 32);
         cursor.writeBits(0, 12);
+    }
+    else if (typeof value === 'string') {
+        cursor.writeBits(1, 1);
+        encodeCron(cursor, value);
+    }
+    else {
+        throw new Error("Invalid timing value: ".concat(value, ", must be a string or number"));
+    }
+}
+/**
+ * Reads a 92 bit timing v1 value from the message
+ *
+ * A period that starts at a given moment reads back as a `<start>/<period>` string. The start holds
+ * whole seconds, so the milliseconds `toISOString` writes are dropped and the value decodes to the
+ * spelling the protocol documents.
+ *
+ * @param {ReadCursor} cursor Instance of ReadCursor containing the received message
+ * @returns a cron expression, the period in minutes, or a start and a period
+ */
+function decodeTimingV1(context, cursor, 
+// eslint-disable-next-line @typescript-eslint/no-unused-vars
+recvTime) {
+    var isCron = cursor.readBits(1) === 1;
+    if (isCron) {
+        return decodeCron(cursor);
+    }
+    var period = cursor.readBits(PERIOD_BITS);
+    var startsAtGivenMoment = cursor.readBits(1) === 1;
+    if (!startsAtGivenMoment) {
+        // The 70 remaining bits are reserved. Read them in the chunks encodeTimingV1 writes.
+        cursor.readBits(32);
+        cursor.readBits(32);
+        cursor.readBits(6);
+        return period;
+    }
+    var start = cursor.readBits(32);
+    // The 38 remaining bits are reserved. Read them in the chunks encodeTimingV1 writes.
+    cursor.readBits(32);
+    cursor.readBits(6);
+    var startDate = new Date(start * 1000)
+        .toISOString()
+        .replace(/\.000Z$/, 'Z');
+    return startDate + '/' + period;
+}
+/**
+ * Writes a 92 bit timing v1 value to the message
+ *
+ * Encoded as one of:
+ * - cron, if the value is a cron string:
+ *   | 1 | 91bits cron |
+ * - period, if the value is a number:
+ *   | 0 | 20bit period | 0 | 70bits rfu (0) |
+ * - period starting at a given moment, if the value is a `<start>/<period>` string:
+ *   | 0 | 20bit period | 1 | 32bit start | 38bits rfu (0) |
+ *
+ * The first bit specifies whether the encoded value is a cron or a period, the bit after the period
+ * whether the period starts at a given moment. A period without a start runs with an offset that
+ * each device picks for itself, a period with a start is aligned to that moment on every device.
+ *
+ * @param {WriteCursor} cursor Instance of WriteCursor to write the message
+ * @param {Number} value The timing to write, a cron expression, a period, or a start and a period
+ */
+function encodeTimingV1(cursor, value) {
+    if (typeof value === 'string') {
+        // Surrounding space would send a start/period to the cron branch, which then reports the wrong
+        // form back to the caller
+        value = value.trim();
+    }
+    if (typeof value === 'number' ||
+        (typeof value === 'string' && !isNaN(value))) {
+        cursor.writeBits(0, 1);
+        encodePeriod(cursor, Number(value), PERIOD_BITS);
+        cursor.writeBits(0, 1); // does not start at a given moment
+        cursor.writeBits(0, 32);
+        cursor.writeBits(0, 32);
+        cursor.writeBits(0, 6);
+    }
+    else if (typeof value === 'string' && isStartAndPeriod(value)) {
+        var parts = value.split('/');
+        if (parts.length !== 2) {
+            throw new Error("Invalid timing value: ".concat(value, ", must be \"<start>/<period>\""));
+        }
+        // One message covers every start that is not a real date: the wrong shape, a time that does not
+        // exist, and a day that does not exist all leave the reader with the same thing to do
+        var parsed = Date.parse(parts[0]);
+        if (!START_PATTERN.test(parts[0]) || isNaN(parsed)) {
+            throw new Error("Invalid start value: ".concat(parts[0], ", must be an ISO 8601 date such as 2026-01-01T00:00:00Z"));
+        }
+        var start = Math.floor(parsed / 1000);
+        if (start < 0 || start > START_MAX) {
+            throw new Error("Invalid start value: ".concat(parts[0], ", must be between 1970-01-01T00:00:00Z and 2106-02-07T06:28:15Z"));
+        }
+        // After the range check, so that a year `Date.UTC` cannot rebuild is reported as out of range
+        if (!isRealCalendarDate(parts[0])) {
+            throw new Error("Invalid start value: ".concat(parts[0], ", must be an ISO 8601 date such as 2026-01-01T00:00:00Z"));
+        }
+        if (parts[1] === '' || isNaN(parts[1])) {
+            throw new Error("Invalid period value: ".concat(parts[1], ", must be an integer"));
+        }
+        cursor.writeBits(0, 1);
+        encodePeriod(cursor, Number(parts[1]), PERIOD_BITS);
+        cursor.writeBits(1, 1); // starts at a given moment
+        cursor.writeBits(start, 32);
+        cursor.writeBits(0, 32);
+        cursor.writeBits(0, 6);
     }
     else if (typeof value === 'string') {
         cursor.writeBits(1, 1);
@@ -645,14 +900,377 @@ recvTime // eslint-disable-line @typescript-eslint/no-unused-vars
     }
     return frequencies;
 }
-function decodeVbSpectrumMagnitudesV0(context, cursor, // eslint-disable-line @typescript-eslint/no-unused-vars
-recvTime // eslint-disable-line @typescript-eslint/no-unused-vars
-) {
-    var scaling = context.magnitudes_scaling;
-    return context.magnitude_values.map(function (value) {
-        return scaling * value;
+// The spectrum is sampled at 0, step, 2 * step, ... and always at the last
+// index, so the final interval can be shorter than the others. A step of 0
+// means the payload carries no noise block at all.
+function calculateNoiseDownsampleIndices(numberOfSamples, downsampleStep) {
+    var indices = [];
+    if (numberOfSamples <= 0 || downsampleStep <= 0) {
+        return indices;
+    }
+    for (var index = 0; index < numberOfSamples; index += downsampleStep) {
+        indices.push(index);
+    }
+    if (indices[indices.length - 1] !== numberOfSamples - 1) {
+        indices.push(numberOfSamples - 1);
+    }
+    return indices;
+}
+// decodeFloat32 returns null when the payload holds NaN or Infinity, and the
+// RLE spectrum header casts that straight to number. Every float the noise
+// reconstruction multiplies has to pass through here first, otherwise a null
+// silently scales the whole noise floor to zero.
+function isUsableNoiseFloat(value) {
+    return typeof value === 'number' && isFinite(value);
+}
+// The generated codecs are linted and shipped as ES5, so Array.prototype.fill
+// is not available. Build the filled array with a plain loop instead.
+function filledNumberArray(length, value) {
+    var filled = [];
+    for (var i = 0; i < length; i++) {
+        filled.push(value);
+    }
+    return filled;
+}
+// Linearly interpolates a sparse set of (index, value) pairs into a dense array of length targetLength.
+function interpolateSpectrumSeries(indices, values, targetLength) {
+    if (targetLength <= 0) {
+        return [];
+    }
+    if (indices.length === 0 || values.length === 0) {
+        return filledNumberArray(targetLength, 0);
+    }
+    if (indices.length === 1 || values.length === 1) {
+        return filledNumberArray(targetLength, values[0]);
+    }
+    var interpolated = new Array(targetLength);
+    var segmentIndex = 0;
+    for (var i = 0; i < targetLength; i++) {
+        // Advance to the segment whose right boundary is >= i
+        while (segmentIndex + 1 < indices.length - 1 &&
+            i > indices[segmentIndex + 1]) {
+            segmentIndex += 1;
+        }
+        var leftIndex = indices[segmentIndex];
+        var rightIndex = indices[Math.min(segmentIndex + 1, indices.length - 1)];
+        var leftValue = values[segmentIndex];
+        var rightValue = values[Math.min(segmentIndex + 1, values.length - 1)];
+        if (rightIndex === leftIndex) {
+            interpolated[i] = leftValue;
+            continue;
+        }
+        // alpha is 0 at leftIndex and 1 at rightIndex
+        var alpha = (i - leftIndex) / (rightIndex - leftIndex);
+        interpolated[i] = leftValue + (rightValue - leftValue) * alpha;
+    }
+    return interpolated;
+}
+// Seed used when the receive time carries no usable number. A fixed value keeps
+// the decode deterministic instead of seeding the generator with NaN.
+var AR_TEXTURE_FALLBACK_SEED = 0;
+// The AR texture is seeded from the receive time, in whole seconds since the
+// epoch. The texture is a statistical stand-in for the noise the device
+// discarded, not a measurement, so the realisation only has to hold still for
+// one decode: two receive times a second apart give two realisations instead of
+// the same repeated ripple.
+//
+// A decode of the same bytes at a different receive time therefore returns
+// different noise. The bins that carry a measured magnitude do not move, and a
+// reconstructed bin never rises above the scaled threshold.
+//
+// An Invalid Date gives NaN from getTime(), so the fallback seed covers it.
+// A receive time before the epoch gives a negative second count, which `>>> 0`
+// wraps into the uint32 range. That is still one seed per receive time.
+function noiseTextureSeed(recvTime) {
+    var milliseconds = recvTime.getTime();
+    if (!isFinite(milliseconds)) {
+        return AR_TEXTURE_FALLBACK_SEED;
+    }
+    return Math.floor(milliseconds / 1000) >>> 0;
+}
+// LCG-based PRNG: same seed always produces the same sequence, so the
+// reconstructed noise is reproducible for a given seed.
+//
+// Every step is exact, so the sequence does not depend on the engine:
+// 1664525 * 0xffffffff + 1013904223 stays below 2^53, so the multiply and the add
+// lose nothing, `>>> 0` is defined on that exact result, and the divisor is a
+// power of two.
+//
+// Consecutive seeds differ by 1, and a raw LCG turns that into a first output
+// differing by only 1664525 / 2^32. Discarding a short prefix lets the
+// difference spread across the state. Summing twelve uniforms per sample already
+// separates adjacent seeds on its own, so this guards the first output rather
+// than being the reason two textures differ.
+var LCG_WARMUP_STEPS = 16;
+function createSeededRandom(seed) {
+    var state = seed >>> 0;
+    var next = function () {
+        state = (1664525 * state + 1013904223) >>> 0;
+        return state / 0x100000000;
+    };
+    for (var i = 0; i < LCG_WARMUP_STEPS; i++) {
+        next();
+    }
+    return next;
+}
+// Number of uniforms summed per sample. The sum of n independent uniforms on
+// [0, 1) has mean n / 2 and variance n / 12, so twelve of them minus six give
+// mean 0 and variance 1. `uniform()` is discrete on a 2^-32 grid rather than
+// continuous, which shifts the mean by about -1.4e-9 and the variance by 2^-64.
+var GAUSSIAN_UNIFORMS_PER_SAMPLE = 12;
+// Generates `length` approximately standard normal samples by summing uniforms
+// (the Irwin-Hall construction).
+//
+// This deliberately avoids the Box-Muller transform. Box-Muller needs Math.log,
+// Math.cos and Math.sin, and ECMAScript leaves those implementation-approximated:
+// two engines may return results that differ in the last bit. The decoded
+// magnitudes are compared against pinned expected values in the protocol
+// examples, and the generated codecs run on whichever engine the network server
+// provides, so a one-bit difference would be a real failure.
+//
+// Summing uniforms uses addition and subtraction only, over the exact inputs
+// createSeededRandom produces, so this generator adds no engine-dependent
+// rounding of its own. That does not make the whole decode engine-independent:
+// readBits, float16ToNumber and decodeFloat32 all reach the texture through
+// Math.pow(2, n) with an integer n, and ECMAScript leaves Math.pow
+// implementation-approximated as well.
+//
+// The distribution is bounded at +/- 6 and has slightly lighter tails than a
+// true normal. The noise floor is a cosmetic stand-in for discarded samples, so
+// the shape of the extreme tail does not matter; reproducibility does.
+function generateGaussianSequence(length, seed) {
+    var uniform = createSeededRandom(seed);
+    var samples = [];
+    for (var i = 0; i < length; i++) {
+        var sum = 0;
+        for (var j = 0; j < GAUSSIAN_UNIFORMS_PER_SAMPLE; j++) {
+            sum += uniform();
+        }
+        samples.push(sum - GAUSSIAN_UNIFORMS_PER_SAMPLE / 2);
+    }
+    return samples;
+}
+function generateArTexture(length, coeffs, noiseStd, seed) {
+    if (length <= 0) {
+        return [];
+    }
+    var order = coeffs.length;
+    // AR_residual_std belongs to the texture, not to the spectrum.
+    // estimateNoiseArCoefficients fits the AR model on fast / max(envelope, 1e-6)
+    // and encodeNoiseFloatArray transmits the square root of that fit's residual
+    // variance, so the value is already in texture units and is applied once,
+    // here. The envelope multiply in reconstructSpectrumNoise then converts
+    // texture units to magnitude units; it is not a second variance scaling.
+    //
+    // Clamp to a tiny positive value so the AR process never degenerates into a
+    // flat zero signal. This also absorbs a negative AR_residual_std: the noise
+    // floor is cosmetic, so a bad value here must not fail the whole uplink.
+    var std = Math.max(noiseStd, 1e-9);
+    var gaussian = generateGaussianSequence(length + order, seed);
+    // Oversized by `order` to give the recurrence zero-initialised priming samples.
+    var texture = filledNumberArray(length + order, 0);
+    for (var i = order; i < texture.length; i++) {
+        var prediction = 0;
+        for (var j = 0; j < order; j++) {
+            // AR recurrence: weighted sum of the previous `order` samples.
+            // The sign convention matches the encoder. encodeNoiseFloatArray in
+            // app/ValidationUtilsVB.h states it as x[n] = sum_{k=1..p}(a_k * x[n-k])
+            // + e[n], and estimateNoiseArCoefficients is a Levinson-Durbin recursion
+            // in that convention, so the coefficients are added here, not subtracted.
+            prediction += coeffs[j] * texture[i - 1 - j];
+        }
+        texture[i] = prediction + gaussian[i] * std;
+        // The coefficients come straight off the air and are never checked for
+        // stability. An unstable filter makes the recurrence diverge, and a
+        // diverged sample multiplied by a zero envelope byte gives NaN, which the
+        // clamp cannot remove. Fall back to a flat texture instead.
+        if (!isFinite(texture[i])) {
+            return filledNumberArray(length, 0);
+        }
+    }
+    // Discard the priming prefix, returning only the `length` valid samples.
+    return texture.slice(order);
+}
+function reconstructSpectrumNoise(spectrumInfo, magnitudesScaling, textureSeed) {
+    var signalLength = spectrumInfo.number_of_magnitude_values;
+    var indices = calculateNoiseDownsampleIndices(signalLength, spectrumInfo.noise_downsample_step);
+    var baselineDownsampled = spectrumInfo.baseline_downsampled;
+    var envelopeDownsampled = spectrumInfo.envelope_downsampled;
+    var noiseFloats = [
+        spectrumInfo.AR_residual_std,
+        spectrumInfo.AR_coefficient1,
+        spectrumInfo.AR_coefficient2,
+        spectrumInfo.AR_coefficient3,
+        spectrumInfo.AR_coefficient4,
+        spectrumInfo.noise_magnitudes_scaling,
+        magnitudesScaling
+    ];
+    if (signalLength <= 0 ||
+        baselineDownsampled.length !== indices.length ||
+        envelopeDownsampled.length !== indices.length ||
+        !noiseFloats.every(isUsableNoiseFloat)) {
+        return filledNumberArray(Math.max(signalLength, 0), 0);
+    }
+    var baselineInterp = interpolateSpectrumSeries(indices, baselineDownsampled, signalLength);
+    var envelopeInterp = interpolateSpectrumSeries(indices, envelopeDownsampled, signalLength);
+    var generatedTexture = generateArTexture(signalLength, [
+        spectrumInfo.AR_coefficient1,
+        spectrumInfo.AR_coefficient2,
+        spectrumInfo.AR_coefficient3,
+        spectrumInfo.AR_coefficient4
+    ], spectrumInfo.AR_residual_std, textureSeed);
+    var scaledThreshold = spectrumInfo.threshold_value * magnitudesScaling;
+    // baseline + envelope * texture is the reconstruction the device encoder
+    // specifies. See encodeNoiseFloatArray in app/ValidationUtilsVB.h in the vb
+    // firmware repository: "reconstruction uses sparse + baseline + envelope *
+    // generated_texture". The encoder does not transmit the texture mean; the
+    // baseline already carries the DC component.
+    //
+    // The threshold is an upper bound on the removed noise, not a detection level
+    // the noise may exceed. compressAndWriteFinalSpectrumToLargeUplinkBuffer
+    // builds the noise model's input as (value < threshold) ? value : 0, so it
+    // passes the whole spectrum with the kept peaks replaced by zero. Every value
+    // the baseline and the envelope describe is therefore below the threshold, and
+    // clamping here reproduces the encoder's own bound.
+    //
+    // Two consequences worth knowing when reading a decoded spectrum:
+    //  - a magnitude above the scaled threshold is always measured, never
+    //    reconstructed. The converse does not hold. The clamp is inclusive, and
+    //    the encoder truncates when it quantises the threshold, so a kept peak can
+    //    land on the threshold too. A bin exactly at the threshold is ambiguous.
+    //  - the zeros that stand in for the kept peaks distort both encoder windows
+    //    around a peak, and not in the same direction. The moving average drops,
+    //    and because the envelope is the RMS of the deviation from that lowered
+    //    average, the envelope rises. So the reconstruction next to a peak swings
+    //    wider than the noise floor really did; it is not simply biased low.
+    return baselineInterp.map(function (baselineValue, index) {
+        var reconstructedNoise = baselineValue + envelopeInterp[index] * generatedTexture[index];
+        return Math.min(scaledThreshold, Math.max(0, reconstructedNoise));
     });
 }
+function decodeVbSpectrumMagnitudeInfoV0(context, cursor, recvTime) {
+    var spectrumInfo;
+    var decodeRleMagnitudeValues = function (rleSpectrumInfo) {
+        var rleMagnitudeCount = rleSpectrumInfo.number_of_magnitude_values;
+        while (rleSpectrumInfo.magnitude_values.length < rleMagnitudeCount) {
+            var runCount = cursor.readBits(8);
+            if (runCount <= 0) {
+                throw new Error('Invalid spectrum RLE run count: ' + runCount);
+            }
+            if (runCount === 1) {
+                var singleCount = cursor.readBits(5);
+                for (var i = 0; i < singleCount; i++) {
+                    if (rleSpectrumInfo.magnitude_values.length >= rleMagnitudeCount) {
+                        throw new Error('Spectrum magnitude data is longer than expected');
+                    }
+                    rleSpectrumInfo.magnitude_values.push(cursor.readBits(10));
+                }
+                continue;
+            }
+            var isNonZeroRun = cursor.readBits(1) === 1;
+            var value = isNonZeroRun ? cursor.readBits(10) : 0;
+            for (var i = 0; i < runCount; i++) {
+                if (rleSpectrumInfo.magnitude_values.length >= rleMagnitudeCount) {
+                    throw new Error('Spectrum magnitude data is longer than expected');
+                }
+                rleSpectrumInfo.magnitude_values.push(value);
+            }
+        }
+    };
+    if (context.compressed) {
+        var thresholdValue = cursor.readBits(10);
+        var numberOfMagnitudeValues = cursor.readBits(14);
+        var rleSpectrumInfo = {
+            threshold_value: thresholdValue,
+            number_of_magnitude_values: numberOfMagnitudeValues,
+            noise_downsample_step: cursor.readBits(8),
+            noise_magnitudes_scaling: decodeFloat32(context, cursor, recvTime),
+            AR_residual_std: decodeFloat32(context, cursor, recvTime),
+            AR_coefficient1: decodeFloat32(context, cursor, recvTime),
+            AR_coefficient2: decodeFloat32(context, cursor, recvTime),
+            AR_coefficient3: decodeFloat32(context, cursor, recvTime),
+            AR_coefficient4: decodeFloat32(context, cursor, recvTime),
+            baseline_downsampled: [],
+            envelope_downsampled: [],
+            magnitude_values: []
+        };
+        decodeRleMagnitudeValues(rleSpectrumInfo);
+        // Align to the next byte boundary if there are any unread bits in the current byte
+        // This is important to ensure that the subsequent reads for baseline and envelope downsampled values are byte-aligned
+        // Purpose: All samples of baseline and envelope downsampled values are stored as 8-bit values.
+        // Starting from the beginning of the byte will simplify the process.
+        if (cursor.unreadBitsInByte > 0) {
+            cursor.readBits(cursor.unreadBitsInByte);
+        }
+        var noisePointCount = calculateNoiseDownsampleIndices(numberOfMagnitudeValues, rleSpectrumInfo.noise_downsample_step).length;
+        var noiseMagnitudesScaling = rleSpectrumInfo.noise_magnitudes_scaling;
+        // A null scaling factor would turn every sample into 0. Read the bytes
+        // regardless -- the cursor must stay aligned -- but leave the arrays empty
+        // so the reconstruction falls back to a flat noise floor.
+        var scalingIsUsable = isUsableNoiseFloat(noiseMagnitudesScaling);
+        var baselineDownsampled = [];
+        var envelopeDownsampled = [];
+        for (var i = 0; i < noisePointCount; i++) {
+            var sample = cursor.readBits(8);
+            if (scalingIsUsable) {
+                baselineDownsampled.push(sample * noiseMagnitudesScaling);
+            }
+        }
+        for (var i = 0; i < noisePointCount; i++) {
+            var sample = cursor.readBits(8);
+            if (scalingIsUsable) {
+                envelopeDownsampled.push(sample * noiseMagnitudesScaling);
+            }
+        }
+        rleSpectrumInfo.baseline_downsampled = baselineDownsampled;
+        rleSpectrumInfo.envelope_downsampled = envelopeDownsampled;
+        spectrumInfo = rleSpectrumInfo;
+    }
+    else {
+        var uncompressedSpectrumInfo = {
+            magnitude_values: []
+        };
+        while (cursor.remainingBits() >= 10) {
+            uncompressedSpectrumInfo.magnitude_values.push(cursor.readBits(10));
+        }
+        spectrumInfo = uncompressedSpectrumInfo;
+    }
+    // At this point, there should be no remaining bits in the cursor except for padding which has to be less than a byte.
+    if (cursor.remainingBits() > 7) {
+        throw new Error("Unexpected remaining bits in the cursor after decoding spectrum magnitude info: ".concat(cursor.remainingBits()));
+    }
+    else if (cursor.remainingBits() > 0) {
+        cursor.readBits(cursor.remainingBits());
+    }
+    context.spectrum_info = spectrumInfo;
+    context.magnitude_values = spectrumInfo.magnitude_values;
+    return spectrumInfo;
+}
+function decodeVbSpectrumMagnitudesV0(context, cursor, recvTime) {
+    var _a, _b;
+    var scaling = context.magnitudes_scaling;
+    var magnitudeValues = (_a = context.magnitude_values) !== null && _a !== void 0 ? _a : (_b = context.spectrum_info) === null || _b === void 0 ? void 0 : _b.magnitude_values;
+    if (!Array.isArray(magnitudeValues)) {
+        throw new Error('Missing spectrum magnitude values');
+    }
+    var scaledMagnitudes = magnitudeValues.map(function (value) {
+        return scaling * value;
+    });
+    if (context.compressed &&
+        context.spectrum_info &&
+        'threshold_value' in context.spectrum_info) {
+        var spectrumInfo = context.spectrum_info;
+        var reconstructedNoise_1 = reconstructSpectrumNoise(spectrumInfo, scaling, noiseTextureSeed(recvTime));
+        // Add the reconstructed noise to the scaled magnitudes, but only for the zero values
+        // This way we do not introduce noise where there was a valid magnitude value
+        return scaledMagnitudes.map(function (value, index) {
+            return value === 0 ? reconstructedNoise_1[index] : value;
+        });
+    }
+    return scaledMagnitudes;
+}
+// The message declares ten harmonics, but carries the first harmonic plus one per byte of
+// nth_harmonic_amplitudes. Past that count there is no harmonic, so the field has no value.
 function decodeVbHarmonicFrequencyV0(context, cursor, // eslint-disable-line @typescript-eslint/no-unused-vars
 recvTime // eslint-disable-line @typescript-eslint/no-unused-vars
 ) {
@@ -666,9 +1284,6 @@ recvTime // eslint-disable-line @typescript-eslint/no-unused-vars
     }
     else {
         context.frequency_index++;
-        if (context.frequency_index >= context.frequencies.length) {
-            throw new Error("Frequency index out of bounds: ".concat(context.frequency_index, " >= ").concat(context.frequencies.length));
-        }
     }
     return context.frequencies[context.frequency_index];
 }
@@ -685,12 +1300,19 @@ recvTime // eslint-disable-line @typescript-eslint/no-unused-vars
     }
     else {
         context.amplitude_index++;
-        if (context.amplitude_index >= context.amplitudes.length) {
-            throw new Error("Frequency index out of bounds: ".concat(context.amplitude_index, " >= ").concat(context.amplitudes.length));
-        }
     }
     return context.amplitudes[context.amplitude_index];
 }
+// A derived type writes no bits: its value follows from the fields that do. The list is the one
+// place that says so, and the encoder map below is built from it, so a name cannot appear in one
+// and not the other.
+var DERIVED_TYPES = [
+    'vb_spectrum_magnitude_info_v0',
+    'vb_spectrum_magnitudes_v0',
+    'vb_spectrum_frequencies_v0',
+    'vb_harmonic_frequency_v0',
+    'vb_harmonic_amplitude_v0'
+];
 // eslint-disable-next-line @typescript-eslint/no-unused-vars, @typescript-eslint/no-empty-function
 function encodeStub(cursor, value) { }
 var TypeCodec_TypeCodec = /** @class */ (function () {
@@ -702,6 +1324,9 @@ var TypeCodec_TypeCodec = /** @class */ (function () {
             float32: decodeFloat32,
             short_timestamp: decodeShortTimestamp,
             timestamp: decodeTimestamp,
+            timing_v0: decodeTimingV0,
+            timing_v1: decodeTimingV1,
+            vb_spectrum_magnitude_info_v0: decodeVbSpectrumMagnitudeInfoV0,
             vb_spectrum_magnitudes_v0: decodeVbSpectrumMagnitudesV0,
             vb_spectrum_frequencies_v0: decodeVbSpectrumFrequenciesV0,
             vb_harmonic_frequency_v0: decodeVbHarmonicFrequencyV0,
@@ -715,18 +1340,30 @@ var TypeCodec_TypeCodec = /** @class */ (function () {
             timestamp: encodeTimestamp,
             short_timestamp: encodeShortTimestamp,
             cron: encodeCron,
-            timing: encodeTiming,
-            vb_spectrum_magnitudes_v0: encodeStub,
-            vb_spectrum_frequencies_v0: encodeStub,
-            vb_harmonic_frequency_v0: encodeStub,
-            vb_harmonic_amplitude_v0: encodeStub
+            timing_v0: encodeTimingV0,
+            timing_v1: encodeTimingV1
         };
+        for (var _i = 0, DERIVED_TYPES_1 = DERIVED_TYPES; _i < DERIVED_TYPES_1.length; _i++) {
+            var type = DERIVED_TYPES_1[_i];
+            this._encoders[type] = encodeStub;
+        }
     }
     TypeCodec.getInstance = function () {
         if (!TypeCodec.instance) {
             TypeCodec.instance = new TypeCodec();
         }
         return TypeCodec.instance;
+    };
+    /**
+     * Whether the type writes no bits. Such a type is derived, so an encode input carries no value
+     * for it and the encoder must not ask for one. Reads the element type of an array, the way
+     * Encoder.encode() does.
+     */
+    TypeCodec.prototype.encodesNothing = function (type) {
+        var arrayPattern = /^(.+)\[(\d+)?\]$/;
+        var arrayMatch = type.match(arrayPattern);
+        var elementType = arrayMatch ? arrayMatch[1] : type;
+        return DERIVED_TYPES.indexOf(elementType) !== -1;
     };
     TypeCodec.prototype.decodeSingle = function (cursor, recvTime, context, type, decodeAsHex) {
         // Check if it's an integer
@@ -759,7 +1396,8 @@ var TypeCodec_TypeCodec = /** @class */ (function () {
         var isArray = !!arrayMatch;
         var value;
         if (isArray) {
-            value = [];
+            var elements = [];
+            value = elements;
             var arrayType = arrayMatch[1];
             var arrayLen = parseInt(arrayMatch[2]);
             if (isNaN(arrayLen)) {
@@ -776,14 +1414,21 @@ var TypeCodec_TypeCodec = /** @class */ (function () {
                             throw e;
                         }
                     }
-                    value.push(element);
+                    if (element === undefined) {
+                        break; // The element type says the payload carries no more values
+                    }
+                    elements.push(element);
                 }
                 // Prevent "Payload has not been decoded completely" warning
                 cursor.readBits(cursor.remainingBits());
             }
             else {
                 for (var i = 0; i < arrayLen; i++) {
-                    value.push(this.decodeSingle(cursor, recvTime, context, arrayType, decodeAsHex));
+                    var element = this.decodeSingle(cursor, recvTime, context, arrayType, decodeAsHex);
+                    if (element === undefined) {
+                        throw new Error("Cannot decode array of \"".concat(arrayType, "\": element ").concat(i, " has no value"));
+                    }
+                    elements.push(element);
                 }
             }
         }
@@ -837,7 +1482,89 @@ var TypeCodec_TypeCodec = /** @class */ (function () {
 }());
 
 
+;// CONCATENATED MODULE: ./src/lib/common/units.ts
+/**
+ * Unit handling that is shared between decode time (the generated codecs, see
+ * applyUSConversions in genericDecoder.ts) and generation time (the unit
+ * validation in CodecBuilder).
+ *
+ * Keep this module free of Node.js APIs: it is bundled into the codecs.
+ */
+/** Unit value of a field whose unit follows from the decoded field name. */
+var DYNAMIC_UNIT = 'dynamic';
+/**
+ * Conversion from the SI unit of a field to its US customary unit, as
+ * `value * scale + offset`. A unit that is not in this table fails at decode
+ * time, so generation rejects it.
+ */
+var UNIT_CONVERSIONS = {
+    celsius: { scale: 1.8, offset: 32 },
+    // A difference between two temperatures, for example a threshold or a delta
+    // channel. It scales like a temperature but takes no offset: the offsets of
+    // the two temperatures cancel out.
+    celsius_difference: { scale: 1.8, offset: 0 },
+    dimensionless: { scale: 1, offset: 0 },
+    millimeters_per_second: { scale: 0.0393701, offset: 0 } // inches per second
+};
+/** Conversion of a unit, or undefined when the unit is unknown. */
+function unitConversion(unit) {
+    if (!Object.prototype.hasOwnProperty.call(UNIT_CONVERSIONS, unit)) {
+        return undefined;
+    }
+    return UNIT_CONVERSIONS[unit];
+}
+/**
+ * A `unit: dynamic` declaration covers several sensor values, because one field
+ * carries the value that the selection enum points to. For example the `x`
+ * field of triaxial_measurement is a velocity, an acceleration or a ratio,
+ * depending on `sensor_value_selection`. The unit therefore comes from the
+ * generated field name, which contains the selection.
+ *
+ * Rules are applied in order and the last match wins. Ratios come last on
+ * purpose: the kurtosis of an acceleration is still a ratio.
+ *
+ * Every rule here resolves an absolute temperature. A field that carries a
+ * temperature difference declares celsius_difference in its description, which
+ * needs no rule.
+ */
+var DYNAMIC_UNIT_RULES = [
+    { keywords: ['acceleration', 'envelope'], unit: 'dimensionless' },
+    { keywords: ['velocity'], unit: 'millimeters_per_second' },
+    { keywords: ['temperature'], unit: 'celsius' },
+    { keywords: ['crest_factor', 'kurtosis'], unit: 'dimensionless' } // ratios
+];
+/**
+ * Resolves the unit of a `unit: dynamic` field from its decoded field name.
+ * Returns undefined when the name carries no known quantity.
+ *
+ * Generation resolves every value of every selection enum, so an unresolved
+ * name in a generated codec can only come from the default of a selection enum
+ * (`unknown`): the device sent a selection that this codec does not define.
+ * See applyUSConversions for what decoding does with it.
+ */
+function resolveDynamicUnit(fieldName) {
+    var resolved = undefined;
+    for (var _i = 0, DYNAMIC_UNIT_RULES_1 = DYNAMIC_UNIT_RULES; _i < DYNAMIC_UNIT_RULES_1.length; _i++) {
+        var rule = DYNAMIC_UNIT_RULES_1[_i];
+        for (var _a = 0, _b = rule.keywords; _a < _b.length; _a++) {
+            var keyword = _b[_a];
+            if (fieldName.indexOf(keyword) !== -1) {
+                resolved = rule.unit;
+            }
+        }
+    }
+    return resolved;
+}
+/**
+ * Every unit that a rule resolves to, so that generation can check that the
+ * rules stay in step with UNIT_CONVERSIONS.
+ */
+function dynamicUnitRuleUnits() {
+    return DYNAMIC_UNIT_RULES.map(function (rule) { return rule.unit; });
+}
+
 ;// CONCATENATED MODULE: ./src/lib/decoding/genericDecoder.ts
+
 
 
 function applyUSConversions(
@@ -860,38 +1587,30 @@ data, units) {
             throw new Error("Field '".concat(key, "' has unit but value is not numeric or array of numbers (got ").concat(typeof value, ")"));
         }
         var unit = units[key];
-        // For temperature fields (like temperature_ambient_min), treat as celsius
-        if (key.startsWith('temperature_')) {
-            unit = 'celsius';
-        }
-        var scale = 1;
-        var offset = 0;
-        if (unit === 'dynamic') {
-            if (key.indexOf('acceleration') !== -1 ||
-                key.indexOf('envelope') !== -1) {
-                unit = 'dimensionless'; // same as SI: g
+        // A dynamic unit follows from the field name. Generation resolves every
+        // value of every selection enum, so a name that does not resolve here can
+        // only carry the default of its selection enum: the device sent a
+        // selection that this codec does not define. Its quantity is unknown, so
+        // the value passes through unconverted rather than gaining a conversion
+        // that claims a quantity we do not know. The field name says `unknown`,
+        // which tells the consumer that the value cannot be interpreted.
+        if (unit === DYNAMIC_UNIT) {
+            var resolved = resolveDynamicUnit(key);
+            if (resolved === undefined) {
+                return "continue";
             }
-            if (key.indexOf('velocity') !== -1) {
-                unit = 'millimeters_per_second';
-            }
-            if (key.indexOf('temperature') !== -1) {
-                unit = 'celsius';
-            }
+            unit = resolved;
         }
         // Apply unit conversions
-        switch (unit) {
-            case 'celsius':
-                scale = 1.8;
-                offset = 32;
-                break;
-            case 'millimeters_per_second':
-                scale = 0.0393701;
-                offset = 0;
-                break;
-            // Units that don't need conversion
-            case 'dimensionless': return "continue";
-            default:
-                throw new Error("Unsupported unit '".concat(unit, "' for '").concat(key, "'"));
+        var conversion = unitConversion(unit);
+        if (conversion === undefined) {
+            throw new Error("Unsupported unit '".concat(unit, "' for '").concat(key, "'"));
+        }
+        var scale = conversion.scale;
+        var offset = conversion.offset;
+        // Units that don't need conversion
+        if (scale === 1 && offset === 0) {
+            return "continue";
         }
         // Apply conversion to single value or array of values
         if (isNumber) {
@@ -994,6 +1713,25 @@ function genericDecodeUplink(input, decodeApplicationUplink, enableUSConversions
                 result.data = postDecode(result.data, decoded.context);
             }
         }
+    }
+    catch (e) {
+        if (e instanceof Error) {
+            result.errors = [e.message];
+        }
+        else {
+            throw e;
+        }
+    }
+    return result;
+}
+function genericDecodeDownlink(input, decodeApplicationDownlink) {
+    var result = {};
+    try {
+        // Make sure that recvTime is of Date type
+        if (typeof input.recvTime === 'string') {
+            input.recvTime = new Date(input.recvTime);
+        }
+        result.data = decodeApplicationDownlink(input).data;
     }
     catch (e) {
         if (e instanceof Error) {
@@ -1439,7 +2177,6 @@ function lookupMessageInterval(intervalIdx) {
 
 ;// CONCATENATED MODULE: ./src/lib/decoding/Decoder.ts
 
-
 function unflattenObject(flatObject) {
     var result = {};
     // NOTE: don't use `Object.entries()` as it is not supported by `js2py`
@@ -1511,9 +2248,17 @@ var Decoder = /** @class */ (function () {
     Decoder.prototype.isFinished = function () {
         return this._cursor.isFinished();
     };
+    Decoder.prototype.remainingBits = function () {
+        return this._cursor.remainingBits();
+    };
     Decoder.prototype.decode = function (fieldId, type, decodeAsHex, decodeToContext, path, unit) {
         if (path === void 0) { path = ''; }
         var value = this._typeCodec.decode(this._cursor, this._input.recvTime, this._context, type, decodeAsHex);
+        // The payload carries no such value, so the field stays out of the result and out of the
+        // units, which is what tells a consumer that the field is absent rather than zero.
+        if (value === undefined) {
+            return undefined;
+        }
         if (decodeToContext) {
             this._context[fieldId] = value;
         }
@@ -1533,17 +2278,27 @@ var Decoder = /** @class */ (function () {
     Decoder.prototype.pullContext = function (fieldId, type) {
         return this.decode(fieldId, type, false, true);
     };
-    Decoder.prototype.pullEnum = function (fieldId, enumeration, path, unit) {
+    Decoder.prototype.readEnum = function (enumeration) {
         var _a;
+        var id = this.readBits(enumeration.size);
+        return { name: (_a = enumeration.values[id]) !== null && _a !== void 0 ? _a : enumeration.default, id: id };
+    };
+    /**
+     * Reads an enum and returns the name together with the value from the message. A value the
+     * codec does not define returns the default name, `unknown`.
+     */
+    Decoder.prototype.pullEnumWithId = function (fieldId, enumeration, path, unit) {
         if (path === void 0) { path = ''; }
-        var value = (_a = enumeration.values[this.readBits(enumeration.size)]) !== null && _a !== void 0 ? _a : enumeration.default;
-        this.setField(fieldId, value, path, unit);
+        var value = this.readEnum(enumeration);
+        this.setField(fieldId, value.name, path, unit);
         return value;
     };
+    Decoder.prototype.pullEnum = function (fieldId, enumeration, path, unit) {
+        if (path === void 0) { path = ''; }
+        return this.pullEnumWithId(fieldId, enumeration, path, unit).name;
+    };
     Decoder.prototype.pullContextEnum = function (fieldId, enumeration) {
-        var _a;
-        var value = (_a = enumeration.values[this.readBits(enumeration.size)]) !== null && _a !== void 0 ? _a : enumeration.default;
-        this._context[fieldId] = value;
+        this._context[fieldId] = this.readEnum(enumeration).name;
     };
     Decoder.prototype.pullDownlinks = function (fieldId, enums, decodeDownlink) {
         var downlinks = [];
@@ -1560,9 +2315,8 @@ var Decoder = /** @class */ (function () {
                 fPort: fPort,
                 recvTime: new Date()
             };
-            var msgDecoder = new Decoder(TypeCodec_TypeCodec.getInstance(), msgInput);
             try {
-                var decoded = decodeDownlink(fPort, msgDecoder);
+                var decoded = decodeDownlink(msgInput);
                 result.data = decoded.data;
             }
             catch (e) {
@@ -1729,6 +2483,11 @@ var Encoder = /** @class */ (function () {
     };
     Encoder.prototype.pushType = function (fieldId, type) {
         // Note: this method cannot be named "push" to enable mangling
+        if (this._typeCodec.encodesNothing(type)) {
+            // A derived field follows from the fields that do write bits, so the input needs no value
+            // for it. A machine fault uplink leaves out the harmonics it does not carry.
+            return;
+        }
         this.encode(fieldId, this.getValue(fieldId), type);
     };
     Encoder.prototype.pushEnum = function (fieldId, enumeration) {
@@ -1881,6 +2640,20 @@ var enums = {
             '4': 'peak_envelope'
         }
     },
+    vb_sensor_value_selection_v1: {
+        id: 'vb_sensor_value_selection_v1',
+        size: 4,
+        default: 'unknown',
+        values: {
+            '0': 'rms_velocity',
+            '1': 'rms_acceleration',
+            '2': 'peak_acceleration',
+            '3': 'rms_envelope',
+            '4': 'peak_envelope',
+            '5': 'crest_factor',
+            '6': 'kurtosis'
+        }
+    },
     vb_fault_type_v0: {
         id: 'vb_fault_type_v0',
         size: 2,
@@ -1925,6 +2698,35 @@ var enums = {
             '15': 'z_peak_envelope'
         }
     },
+    vb_statistics_selection_v1: {
+        id: 'vb_statistics_selection_v1',
+        size: 5,
+        default: 'unknown',
+        values: {
+            '0': 'x_rms_velocity',
+            '1': 'x_rms_acceleration',
+            '2': 'x_peak_acceleration',
+            '3': 'y_rms_velocity',
+            '4': 'y_rms_acceleration',
+            '5': 'y_peak_acceleration',
+            '6': 'z_rms_velocity',
+            '7': 'z_rms_acceleration',
+            '8': 'z_peak_acceleration',
+            '9': 'temperature',
+            '10': 'x_rms_envelope',
+            '11': 'x_peak_envelope',
+            '12': 'y_rms_envelope',
+            '13': 'y_peak_envelope',
+            '14': 'z_rms_envelope',
+            '15': 'z_peak_envelope',
+            '16': 'x_crest_factor',
+            '17': 'y_crest_factor',
+            '18': 'z_crest_factor',
+            '19': 'x_kurtosis',
+            '20': 'y_kurtosis',
+            '21': 'z_kurtosis'
+        }
+    },
     vb_spectrum_type_v0: {
         id: 'vb_spectrum_type_v0',
         size: 2,
@@ -1954,7 +2756,7 @@ var enums = {
             '0': 'ok',
             '1': 'leaking',
             '2': 'blocked',
-            '3': 'steam_on_condensate_side',
+            '3': 'calibration_failed',
             '4': 'calibrating'
         }
     },
@@ -2049,6 +2851,37 @@ var enums = {
             '17': 'z_peak_envelope_above'
         }
     },
+    vb_alert_selection_v2: {
+        id: 'vb_alert_selection_v2',
+        size: 5,
+        default: 'unknown',
+        values: {
+            '0': 'off',
+            '1': 'x_rms_velocity_above',
+            '2': 'x_rms_acceleration_above',
+            '3': 'x_peak_acceleration_above',
+            '4': 'y_rms_velocity_above',
+            '5': 'y_rms_acceleration_above',
+            '6': 'y_peak_acceleration_above',
+            '7': 'z_rms_velocity_above',
+            '8': 'z_rms_acceleration_above',
+            '9': 'z_peak_acceleration_above',
+            '10': 'temperature_above',
+            '11': 'temperature_below',
+            '12': 'x_rms_envelope_above',
+            '13': 'x_peak_envelope_above',
+            '14': 'y_rms_envelope_above',
+            '15': 'y_peak_envelope_above',
+            '16': 'z_rms_envelope_above',
+            '17': 'z_peak_envelope_above',
+            '18': 'x_crest_factor_above',
+            '19': 'y_crest_factor_above',
+            '20': 'z_crest_factor_above',
+            '21': 'x_kurtosis_above',
+            '22': 'y_kurtosis_above',
+            '23': 'z_kurtosis_above'
+        }
+    },
     vb_spectrum_alert_selection_v0: {
         id: 'vb_spectrum_alert_selection_v0',
         size: 5,
@@ -2090,6 +2923,564 @@ var enums = {
         }
     }
 };
+var enumByName = enums;
+var s0 = 'axis';
+var s1 = 'vb_config_axis_v0';
+var s2 = 'range';
+var s3 = 'vb_range_v0';
+var s4 = 'sample_speed_divider';
+var s5 = 'uint8';
+var s6 = 'f_min';
+var s7 = 'pfloat15';
+var s8 = 'f_max';
+var s9 = 'enable_confirmed_message';
+var s10 = 'bool';
+var s11 = 'send_condition.value_type';
+var s12 = 'vb_send_condition_v0';
+var s13 = 'send_condition.threshold';
+var s14 = 'float16';
+var s15 = 'f_min_envelope_filter';
+var s16 = 'f_max_envelope_filter';
+var s17 = 'vb_axis_v0';
+var s18 = 'spectrum_type';
+var s19 = 'vb_spectrum_type_v0';
+var s20 = 'averaging';
+var s21 = 'uint3';
+var s22 = 'time_to_transmit_min';
+var s23 = 'rfu';
+var s24 = 'uint4';
+var s25 = 'num_spectral_lines';
+var s26 = 'uint14';
+var s27 = 'send_condition.hold_off_hours';
+var s28 = 'uint10';
+var s29 = 'uint16';
+var s30 = 'uint6';
+var s31 = 'enable_confirmed_alert';
+var s32 = 'enable_spectrum_on_alert';
+var s33 = 'hold_off_hours';
+var s34 = 'alert_0.selection';
+var s35 = 'vb_alert_selection_v0';
+var s36 = 'alert_0.threshold';
+var s37 = 'alert_0.hysteresis';
+var s38 = 'alert_1.selection';
+var s39 = 'alert_1.threshold';
+var s40 = 'alert_1.hysteresis';
+var s41 = 'alert_2.selection';
+var s42 = 'alert_2.threshold';
+var s43 = 'alert_2.hysteresis';
+var s44 = 'alert_3.selection';
+var s45 = 'alert_3.threshold';
+var s46 = 'alert_3.hysteresis';
+var s47 = 'alert_4.selection';
+var s48 = 'alert_4.threshold';
+var s49 = 'alert_4.hysteresis';
+var s50 = 'alert_5.selection';
+var s51 = 'alert_5.threshold';
+var s52 = 'alert_5.hysteresis';
+var s53 = 'alert_6.selection';
+var s54 = 'alert_6.threshold';
+var s55 = 'alert_6.hysteresis';
+var s56 = 'alert_7.selection';
+var s57 = 'alert_7.threshold';
+var s58 = 'alert_7.hysteresis';
+var s59 = 'vb_alert_selection_v1';
+var s60 = 'vb_alert_selection_v2';
+var s61 = 'vb_spectrum_alert_selection_v0';
+var configFields0 = [];
+var configFields1 = [
+    [s0, s1, 1],
+    [s2, s3, 1],
+    [s4, s5, 0],
+    [s6, s7, 0],
+    [s8, s7, 0],
+    [s9, s10, 0],
+    [s11, s12, 1],
+    [s13, s14, 0]
+];
+var configFields2 = [
+    [s0, s1, 1],
+    [s2, s3, 1],
+    [s6, s7, 0],
+    [s8, s7, 0],
+    [s9, s10, 0],
+    [s11, s12, 1],
+    [s13, s14, 0]
+];
+var configFields3 = [
+    [s0, s1, 1],
+    [s2, s3, 1],
+    [s6, s7, 0],
+    [s8, s7, 0],
+    [s15, s7, 0],
+    [s16, s7, 0],
+    [s9, s10, 0],
+    [s11, s12, 1],
+    [s13, s14, 0]
+];
+var configFields4 = [
+    [s2, s3, 1],
+    ['sensor_value_selection.rms_velocity', s10, 0],
+    ['sensor_value_selection.rms_acceleration', s10, 0],
+    ['sensor_value_selection.peak_acceleration', s10, 0],
+    ['sensor_value_selection.rms_envelope', s10, 0],
+    ['sensor_value_selection.peak_envelope', s10, 0],
+    [s6, s7, 0],
+    [s8, s7, 0],
+    [s15, s7, 0],
+    [s16, s7, 0],
+    [s9, s10, 0],
+    [s11, s12, 1],
+    [s13, s14, 0]
+];
+var configFields5 = [
+    [s2, s3, 1],
+    ['sensor_value_selection.rms_velocity', s10, 0],
+    ['sensor_value_selection.rms_acceleration', s10, 0],
+    ['sensor_value_selection.peak_acceleration', s10, 0],
+    ['sensor_value_selection.rms_envelope', s10, 0],
+    ['sensor_value_selection.peak_envelope', s10, 0],
+    ['sensor_value_selection.crest_factor', s10, 0],
+    ['sensor_value_selection.kurtosis', s10, 0],
+    [s6, s7, 0],
+    [s8, s7, 0],
+    [s15, s7, 0],
+    [s16, s7, 0],
+    [s9, s10, 0],
+    [s11, s12, 1],
+    [s13, s14, 0]
+];
+var configFields6 = [
+    [s2, s3, 1],
+    [s4, s5, 0],
+    [s6, s7, 0],
+    [s8, s7, 0]
+];
+var configFields7 = [
+    [s2, s3, 1],
+    [s6, s7, 0],
+    [s8, s7, 0],
+    [s15, s7, 0],
+    [s16, s7, 0],
+    ['number_of_measurements', s5, 0],
+    ['statistics_selection.x_rms_velocity', s10, 0],
+    ['statistics_selection.x_rms_acceleration', s10, 0],
+    ['statistics_selection.x_peak_acceleration', s10, 0],
+    ['statistics_selection.x_rms_envelope', s10, 0],
+    ['statistics_selection.x_peak_envelope', s10, 0],
+    ['statistics_selection.y_rms_velocity', s10, 0],
+    ['statistics_selection.y_rms_acceleration', s10, 0],
+    ['statistics_selection.y_peak_acceleration', s10, 0],
+    ['statistics_selection.y_rms_envelope', s10, 0],
+    ['statistics_selection.y_peak_envelope', s10, 0],
+    ['statistics_selection.z_rms_velocity', s10, 0],
+    ['statistics_selection.z_rms_acceleration', s10, 0],
+    ['statistics_selection.z_peak_acceleration', s10, 0],
+    ['statistics_selection.z_rms_envelope', s10, 0],
+    ['statistics_selection.z_peak_envelope', s10, 0],
+    ['statistics_selection.temperature', s10, 0],
+    ['statistics_update_condition.value_type', s12, 1],
+    ['statistics_update_condition.threshold', s14, 0]
+];
+var configFields8 = [
+    [s2, s3, 1],
+    [s6, s7, 0],
+    [s8, s7, 0],
+    [s15, s7, 0],
+    [s16, s7, 0],
+    ['number_of_measurements', s5, 0],
+    ['statistics_selection.x_rms_velocity', s10, 0],
+    ['statistics_selection.x_rms_acceleration', s10, 0],
+    ['statistics_selection.x_peak_acceleration', s10, 0],
+    ['statistics_selection.x_rms_envelope', s10, 0],
+    ['statistics_selection.x_peak_envelope', s10, 0],
+    ['statistics_selection.y_rms_velocity', s10, 0],
+    ['statistics_selection.y_rms_acceleration', s10, 0],
+    ['statistics_selection.y_peak_acceleration', s10, 0],
+    ['statistics_selection.y_rms_envelope', s10, 0],
+    ['statistics_selection.y_peak_envelope', s10, 0],
+    ['statistics_selection.z_rms_velocity', s10, 0],
+    ['statistics_selection.z_rms_acceleration', s10, 0],
+    ['statistics_selection.z_peak_acceleration', s10, 0],
+    ['statistics_selection.z_rms_envelope', s10, 0],
+    ['statistics_selection.z_peak_envelope', s10, 0],
+    ['statistics_selection.temperature', s10, 0],
+    ['statistics_selection.x_crest_factor', s10, 0],
+    ['statistics_selection.y_crest_factor', s10, 0],
+    ['statistics_selection.z_crest_factor', s10, 0],
+    ['statistics_selection.x_kurtosis', s10, 0],
+    ['statistics_selection.y_kurtosis', s10, 0],
+    ['statistics_selection.z_kurtosis', s10, 0],
+    ['statistics_update_condition.value_type', s12, 1],
+    ['statistics_update_condition.threshold', s14, 0]
+];
+var configFields9 = [
+    [s0, s17, 1],
+    [s2, s3, 1],
+    [s4, s5, 0],
+    [s6, s7, 0],
+    [s8, s7, 0],
+    [s18, s19, 1],
+    [s20, s21, 0],
+    [s22, s7, 0],
+    [s11, s12, 1],
+    [s13, s14, 0],
+    [s23, s24, 8]
+];
+var configFields10 = [
+    [s0, s17, 1],
+    [s2, s3, 1],
+    [s25, s26, 0],
+    [s6, s7, 0],
+    [s8, s7, 0],
+    [s15, s7, 0],
+    [s16, s7, 0],
+    [s18, s19, 1],
+    [s20, s21, 0],
+    [s22, s7, 0],
+    [s11, s12, 1],
+    [s13, s14, 0],
+    [s27, s28, 0]
+];
+var configFields11 = [
+    [s0, s17, 1],
+    [s2, s3, 1],
+    [s25, s26, 0],
+    [s6, s7, 0],
+    [s8, s7, 0],
+    [s15, s7, 0],
+    [s16, s7, 0],
+    [s18, s19, 1],
+    [s20, s21, 0],
+    [s22, s7, 0],
+    [s11, s12, 1],
+    [s13, s14, 0],
+    [s27, s28, 0],
+    ['compressed', s10, 0]
+];
+var configFields12 = [
+    [s0, s1, 1],
+    [s2, s3, 1],
+    [s4, s5, 0],
+    [s6, s7, 0],
+    [s8, s7, 0],
+    ['fault_type', 'vb_fault_type_v0', 1],
+    [s11, s12, 1],
+    [s13, s14, 0]
+];
+var configFields13 = [
+    ['enable_spectrum_on_fault', s10, 0],
+    ['spectrum_hold_off_hours', s28, 0],
+    ['spectrum_time_to_transmit_min', s7, 0],
+    [s0, s1, 1],
+    [s2, s3, 1],
+    [s6, s7, 0],
+    [s8, s7, 0],
+    [s15, s7, 0],
+    [s16, s7, 0],
+    ['machine_fault_selection.common_faults', s10, 0],
+    ['machine_fault_selection.bearing_faults', s10, 0],
+    [s11, s12, 1],
+    [s13, s14, 0]
+];
+var configFields14 = [
+    ['enable_spectrum_on_fault', s10, 0],
+    ['compress_spectrum', s10, 0],
+    ['spectrum_hold_off_hours', s28, 0],
+    ['spectrum_time_to_transmit_min', s7, 0],
+    [s0, s1, 1],
+    [s2, s3, 1],
+    [s6, s7, 0],
+    [s8, s7, 0],
+    [s15, s7, 0],
+    [s16, s7, 0],
+    ['machine_fault_selection.common_faults', s10, 0],
+    ['machine_fault_selection.bearing_faults', s10, 0],
+    [s11, s12, 1],
+    [s13, s14, 0]
+];
+var configFields15 = [
+    [s0, s17, 1],
+    [s2, s3, 1],
+    [s6, s7, 0],
+    [s8, s7, 0],
+    ['number_of_samples', s26, 0],
+    [s22, s7, 0],
+    [s11, s12, 1],
+    [s13, s14, 0],
+    [s27, s28, 0]
+];
+var configFields16 = [
+    [s0, s17, 1],
+    [s2, s3, 1],
+    [s6, s7, 0],
+    [s8, s7, 0],
+    ['number_of_samples', s29, 0],
+    [s22, s7, 0],
+    [s11, s12, 1],
+    [s13, s14, 0],
+    [s27, s28, 0]
+];
+var configFields17 = [
+    [s6, 'float32', 0],
+    [s8, 'float32', 0],
+    ['blocked_state_holdoff_hours', s28, 0],
+    [s9, s10, 0]
+];
+var configFields18 = [
+    ['command', 'schedule_set_command_v0', 1],
+    ['timing', 'timing_v0', 0],
+    ['triggered_on_button_press', s10, 0],
+    ['send', s10, 0],
+    [s23, s30, 8],
+    ['settings', 'schedule_settings', 2]
+];
+var configFields19 = [
+    ['allow_deactivation', s10, 0],
+    ['require_sensor_pairing', s10, 0],
+    ['enable_class_b', s10, 0],
+    ['time_synchronization_interval_days', s21, 0],
+    ['fragmented_uplink_redundancy_percent', s5, 0],
+    [s23, 'uint2', 8]
+];
+var configFields20 = [
+    [s31, s10, 0],
+    [s32, s10, 0],
+    [s18, s19, 1],
+    [s22, s7, 0],
+    [s33, s28, 0],
+    [s34, s35, 1],
+    [s36, s14, 0],
+    [s37, s7, 0],
+    [s38, s35, 1],
+    [s39, s14, 0],
+    [s40, s7, 0],
+    [s41, s35, 1],
+    [s42, s14, 0],
+    [s43, s7, 0],
+    [s44, s35, 1],
+    [s45, s14, 0],
+    [s46, s7, 0],
+    [s47, s35, 1],
+    [s48, s14, 0],
+    [s49, s7, 0],
+    [s50, s35, 1],
+    [s51, s14, 0],
+    [s52, s7, 0],
+    [s53, s35, 1],
+    [s54, s14, 0],
+    [s55, s7, 0],
+    [s56, s35, 1],
+    [s57, s14, 0],
+    [s58, s7, 0],
+    [s23, s30, 8]
+];
+var configFields21 = [
+    [s31, s10, 0],
+    [s32, s10, 0],
+    [s18, s19, 1],
+    [s22, s7, 0],
+    [s33, s28, 0],
+    [s25, s26, 0],
+    [s34, s59, 1],
+    [s36, s14, 0],
+    [s37, s7, 0],
+    [s38, s59, 1],
+    [s39, s14, 0],
+    [s40, s7, 0],
+    [s41, s59, 1],
+    [s42, s14, 0],
+    [s43, s7, 0],
+    [s44, s59, 1],
+    [s45, s14, 0],
+    [s46, s7, 0],
+    [s47, s59, 1],
+    [s48, s14, 0],
+    [s49, s7, 0],
+    [s50, s59, 1],
+    [s51, s14, 0],
+    [s52, s7, 0],
+    [s53, s59, 1],
+    [s54, s14, 0],
+    [s55, s7, 0],
+    [s56, s59, 1],
+    [s57, s14, 0],
+    [s58, s7, 0],
+    [s23, s30, 8]
+];
+var configFields22 = [
+    [s31, s10, 0],
+    [s32, s10, 0],
+    [s18, s19, 1],
+    [s22, s7, 0],
+    [s33, s28, 0],
+    [s25, s26, 0],
+    ['compress_spectrum', s10, 0],
+    [s34, s60, 1],
+    [s36, s14, 0],
+    [s37, s7, 0],
+    [s38, s60, 1],
+    [s39, s14, 0],
+    [s40, s7, 0],
+    [s41, s60, 1],
+    [s42, s14, 0],
+    [s43, s7, 0],
+    [s44, s60, 1],
+    [s45, s14, 0],
+    [s46, s7, 0],
+    [s47, s60, 1],
+    [s48, s14, 0],
+    [s49, s7, 0],
+    [s50, s60, 1],
+    [s51, s14, 0],
+    [s52, s7, 0],
+    [s53, s60, 1],
+    [s54, s14, 0],
+    [s55, s7, 0],
+    [s56, s60, 1],
+    [s57, s14, 0],
+    [s58, s7, 0],
+    [s23, 'uint5', 8]
+];
+var configFields23 = [
+    [s31, s10, 0],
+    [s32, s10, 0],
+    [s22, s7, 0],
+    [s33, s28, 0],
+    [s34, s61, 1],
+    [s36, s7, 0],
+    [s37, s7, 0],
+    ['alert_0.f_min', s7, 0],
+    ['alert_0.f_max', s7, 0],
+    [s38, s61, 1],
+    [s39, s7, 0],
+    [s40, s7, 0],
+    ['alert_1.f_min', s7, 0],
+    ['alert_1.f_max', s7, 0],
+    [s41, s61, 1],
+    [s42, s7, 0],
+    [s43, s7, 0],
+    ['alert_2.f_min', s7, 0],
+    ['alert_2.f_max', s7, 0],
+    [s44, s61, 1],
+    [s45, s7, 0],
+    [s46, s7, 0],
+    ['alert_3.f_min', s7, 0],
+    ['alert_3.f_max', s7, 0],
+    [s47, s61, 1],
+    [s48, s7, 0],
+    [s49, s7, 0],
+    ['alert_4.f_min', s7, 0],
+    ['alert_4.f_max', s7, 0]
+];
+var configFields24 = [
+    ['rpm_min', s29, 0],
+    ['rpm_max', s29, 0]
+];
+var configFields25 = [
+    ['command', 'sts_calibration_command_v0', 1],
+    ['spl_db_leaking_threshold', s14, 0],
+    ['temperature_difference_threshold_blocked', s5, 0],
+    [s6, 'uint7', 0],
+    [s8, 'uint7', 0]
+];
+var configFields = {
+    'transmitter_status-0': configFields0,
+    'transmitter_status-1': configFields0,
+    'transmitter_battery-0': configFields0,
+    'transmitter_battery-1': configFields0,
+    'vb_measurement-0': configFields1,
+    'vb_measurement-1': configFields2,
+    'vb_measurement-2': configFields2,
+    'vb_measurement_envelope-0': configFields3,
+    'vb_measurement_envelope-1': configFields3,
+    'vb_triaxial_measurement-0': configFields4,
+    'vb_triaxial_measurement-1': configFields5,
+    'vb_statistics_x_rms_velocity-0': configFields6,
+    'vb_statistics_x_rms_acceleration-0': configFields6,
+    'vb_statistics_x_peak_acceleration-0': configFields6,
+    'vb_statistics_y_rms_velocity-0': configFields6,
+    'vb_statistics_y_rms_acceleration-0': configFields6,
+    'vb_statistics_y_peak_acceleration-0': configFields6,
+    'vb_statistics_z_rms_velocity-0': configFields6,
+    'vb_statistics_z_rms_acceleration-0': configFields6,
+    'vb_statistics_z_peak_acceleration-0': configFields6,
+    'vb_statistics_temperature-0': configFields6,
+    'vb_statistics-0': configFields7,
+    'vb_statistics-1': configFields8,
+    'vb_spectrum-0': configFields9,
+    'vb_spectrum-1': configFields10,
+    'vb_spectrum-2': configFields11,
+    'vb_machine_fault_indicator-0': configFields12,
+    'vb_machine_fault_indicator-1': configFields13,
+    'vb_machine_fault_indicator-2': configFields14,
+    'vb_time_waveform-0': configFields15,
+    'vb_time_waveform-1': configFields16,
+    'sts_measurement-0': configFields17,
+    'schedule-0': configFields18,
+    'transmitter-0': configFields19,
+    'vb_alert-0': configFields20,
+    'vb_alert-1': configFields21,
+    'vb_alert-2': configFields22,
+    'vb_spectrum_alert-0': configFields23,
+    'vb_asset-0': configFields24,
+    'sts_calibration-0': configFields25
+};
+var configGroups = {
+    schedule_settings: [
+        'schedule_type_v0',
+        s24,
+        4,
+        [
+            'transmitter_status-0',
+            'transmitter_status-1',
+            'transmitter_battery-0',
+            'transmitter_battery-1',
+            'vb_measurement-0',
+            'vb_measurement-1',
+            'vb_measurement-2',
+            'vb_measurement_envelope-0',
+            'vb_measurement_envelope-1',
+            'vb_triaxial_measurement-0',
+            'vb_triaxial_measurement-1',
+            'vb_statistics_x_rms_velocity-0',
+            'vb_statistics_x_rms_acceleration-0',
+            'vb_statistics_x_peak_acceleration-0',
+            'vb_statistics_y_rms_velocity-0',
+            'vb_statistics_y_rms_acceleration-0',
+            'vb_statistics_y_peak_acceleration-0',
+            'vb_statistics_z_rms_velocity-0',
+            'vb_statistics_z_rms_acceleration-0',
+            'vb_statistics_z_peak_acceleration-0',
+            'vb_statistics_temperature-0',
+            'vb_statistics-0',
+            'vb_statistics-1',
+            'vb_spectrum-0',
+            'vb_spectrum-1',
+            'vb_spectrum-2',
+            'vb_machine_fault_indicator-0',
+            'vb_machine_fault_indicator-1',
+            'vb_machine_fault_indicator-2',
+            'vb_time_waveform-0',
+            'vb_time_waveform-1',
+            'sts_measurement-0'
+        ]
+    ],
+    device_configuration: [
+        'device_configuration_type_v0',
+        s24,
+        4,
+        [
+            'schedule-0',
+            'transmitter-0',
+            'vb_alert-0',
+            'vb_alert-1',
+            'vb_alert-2',
+            'vb_spectrum_alert-0',
+            'vb_asset-0',
+            'sts_calibration-0'
+        ]
+    ]
+};
 function decodeUplink(input) {
     var decoder = new Decoder(TypeCodec_TypeCodec.getInstance(), input);
     var message_id = decoder.readBits(4);
@@ -2120,6 +3511,14 @@ function decodeUplink(input) {
             decoder.pullHex('tag', 'uint32');
             decoder.pullEnum('type', enums.device_configuration_type_v0);
             decoder.pullEnum('status', enums.configuration_update_status_v0);
+            break;
+        case 0xb10: // configuration_read_answer
+            decoder.setNameAndVersion('configuration_read_answer', 0);
+            decoder.pull('transmitter', 'bool');
+            decoder.pull('sensor', 'bool');
+            decoder.pull('schedule', 'bool');
+            decoder.pullContext('rfu', 'uint5');
+            decoder.pullDownlinks('configurations', enums, decodeDownlink);
             break;
         case 0xb20: // schedule_update_answer
             decoder.setNameAndVersion('schedule_update_answer', 0);
@@ -2238,6 +3637,16 @@ function decodeUplink(input) {
             decoder.pull('y', 'float16', 'slot.field_id.sensor_value_selection', 'dynamic');
             decoder.pull('z', 'float16', 'slot.field_id.sensor_value_selection', 'dynamic');
             break;
+        case 0x1181: // triaxial_measurement
+            decoder.setNameAndVersion('triaxial_measurement', 1);
+            decoder.pullContext('slot', 'uint4');
+            decoder.pull('timestamp', 'short_timestamp');
+            decoder.pullContextEnum('sensor_value_selection', enums.vb_sensor_value_selection_v1);
+            decoder.pull('sensor_temperature', 'int8', '', 'celsius');
+            decoder.pull('x', 'float16', 'slot.field_id.sensor_value_selection', 'dynamic');
+            decoder.pull('y', 'float16', 'slot.field_id.sensor_value_selection', 'dynamic');
+            decoder.pull('z', 'float16', 'slot.field_id.sensor_value_selection', 'dynamic');
+            break;
         case 0x1120: // alert
             decoder.setNameAndVersion('alert', 0);
             decoder.pull('timestamp', 'short_timestamp');
@@ -2295,6 +3704,15 @@ function decodeUplink(input) {
             decoder.pull('max_timestamp', 'short_timestamp', 'selection');
             decoder.pullContext('rfu', 'uint4');
             break;
+        case 0x1141: // statistics
+            decoder.setNameAndVersion('statistics', 1);
+            decoder.pullContextEnum('selection', enums.vb_statistics_selection_v1);
+            decoder.pull('min', 'float16', 'selection', 'dynamic');
+            decoder.pull('max', 'float16', 'selection', 'dynamic');
+            decoder.pull('avg', 'float16', 'selection', 'dynamic');
+            decoder.pull('max_timestamp', 'short_timestamp', 'selection');
+            decoder.pullContext('rfu', 'uint3');
+            break;
         case 0x1150: // spectrum
             decoder.setNameAndVersion('spectrum', 0);
             decoder.pull('timestamp', 'timestamp');
@@ -2333,14 +3751,35 @@ function decodeUplink(input) {
             decoder.pull('frequencies', 'vb_spectrum_frequencies_v0', 'axis.spectrum_type');
             decoder.pull('magnitudes', 'vb_spectrum_magnitudes_v0', 'axis.spectrum_type', 'dynamic');
             break;
+        case 0x1152: // spectrum
+            decoder.setNameAndVersion('spectrum', 2);
+            decoder.pull('timestamp', 'timestamp');
+            decoder.pullEnum('trigger_reason', enums.vb_trigger_reason_v0);
+            decoder.pull('slot', 'uint4');
+            decoder.pullContextEnum('axis', enums.vb_axis_v0);
+            decoder.pullContextEnum('spectrum_type', enums.vb_spectrum_type_v0);
+            decoder.pull('sensor_temperature', 'int8', '', 'celsius');
+            decoder.pullContext('df', 'float16');
+            decoder.pullContext('f_min', 'float16');
+            decoder.pull('peak_acceleration', 'float16', 'axis', 'dimensionless');
+            decoder.pull('rms_acceleration', 'float16', 'axis', 'dimensionless');
+            decoder.pull('rms_velocity', 'float16', 'axis', 'millimeters_per_second');
+            decoder.pull('rpm', 'float32', 'axis');
+            decoder.pullContext('magnitudes_scaling', 'pfloat15');
+            decoder.pullContext('compressed', 'bool');
+            decoder.pullContext('rfu', 'uint5');
+            decoder.pullContext('spectrum_info', 'vb_spectrum_magnitude_info_v0');
+            decoder.pull('frequencies', 'vb_spectrum_frequencies_v0', 'axis.spectrum_type');
+            decoder.pull('magnitudes', 'vb_spectrum_magnitudes_v0', 'axis.spectrum_type', 'dynamic');
+            break;
         case 0x11a0: // time_waveform
             decoder.setNameAndVersion('time_waveform', 0);
             decoder.pullContext('slot', 'uint4');
             decoder.pull('timestamp', 'timestamp');
             decoder.pullContextEnum('axis', enums.vb_axis_v0);
-            decoder.pull('sample_speed', 'float32', 'slot.axis');
+            decoder.pull('sample_speed', 'float32', 'slot.axis', 'dimensionless');
             decoder.pullContext('rfu', 'uint2');
-            decoder.pull('time_waveform_values', 'float16[]', 'slot.axis');
+            decoder.pull('time_waveform_values', 'float16[]', 'slot.axis', 'dimensionless');
             break;
         case 0x1190: // sts_measurement
             decoder.setNameAndVersion('sts_measurement', 0);
@@ -2354,7 +3793,7 @@ function decodeUplink(input) {
         case 0x11b0: // sts_calibration_values
             decoder.setNameAndVersion('sts_calibration_values', 0);
             decoder.pull('sts_calibration_spl_db_leaking_threshold', 'float16');
-            decoder.pull('sts_calibration_temperature_difference_threshold_blocked', 'uint8', '', 'celsius');
+            decoder.pull('sts_calibration_temperature_difference_threshold_blocked', 'uint8', '', 'celsius_difference');
             decoder.pull('sts_calibration_f_min', 'uint7');
             decoder.pull('sts_calibration_f_max', 'uint7');
             decoder.pullContext('rfu', 'uint2');
@@ -2373,755 +3812,113 @@ function decodeUplink(input) {
     };
 }
 function decodeConfig(fieldId, groupName, decoder) {
-    switch (groupName) {
-        case 'schedule_settings': {
-            var configType = decoder.pullEnum(fieldId + '.type', enums.schedule_type_v0);
-            var configVersion = decoder.pull(fieldId + '.version', 'uint4');
-            switch (configType + '-' + configVersion) {
-                case 'transmitter_status-0':
-                    break;
-                case 'transmitter_status-1':
-                    break;
-                case 'transmitter_battery-0':
-                    break;
-                case 'transmitter_battery-1':
-                    break;
-                case 'vb_measurement-0':
-                    decoder.pullEnum(fieldId + '.axis', enums.vb_config_axis_v0);
-                    decoder.pullEnum(fieldId + '.range', enums.vb_range_v0);
-                    decoder.pull(fieldId + '.sample_speed_divider', 'uint8');
-                    decoder.pull(fieldId + '.f_min', 'pfloat15');
-                    decoder.pull(fieldId + '.f_max', 'pfloat15');
-                    decoder.pull(fieldId + '.enable_confirmed_message', 'bool');
-                    decoder.pullEnum(fieldId + '.send_condition.value_type', enums.vb_send_condition_v0);
-                    decoder.pull(fieldId + '.send_condition.threshold', 'float16');
-                    break;
-                case 'vb_measurement-1':
-                    decoder.pullEnum(fieldId + '.axis', enums.vb_config_axis_v0);
-                    decoder.pullEnum(fieldId + '.range', enums.vb_range_v0);
-                    decoder.pull(fieldId + '.f_min', 'pfloat15');
-                    decoder.pull(fieldId + '.f_max', 'pfloat15');
-                    decoder.pull(fieldId + '.enable_confirmed_message', 'bool');
-                    decoder.pullEnum(fieldId + '.send_condition.value_type', enums.vb_send_condition_v0);
-                    decoder.pull(fieldId + '.send_condition.threshold', 'float16');
-                    break;
-                case 'vb_measurement_envelope-0':
-                    decoder.pullEnum(fieldId + '.axis', enums.vb_config_axis_v0);
-                    decoder.pullEnum(fieldId + '.range', enums.vb_range_v0);
-                    decoder.pull(fieldId + '.f_min', 'pfloat15');
-                    decoder.pull(fieldId + '.f_max', 'pfloat15');
-                    decoder.pull(fieldId + '.f_min_envelope_filter', 'pfloat15');
-                    decoder.pull(fieldId + '.f_max_envelope_filter', 'pfloat15');
-                    decoder.pull(fieldId + '.enable_confirmed_message', 'bool');
-                    decoder.pullEnum(fieldId + '.send_condition.value_type', enums.vb_send_condition_v0);
-                    decoder.pull(fieldId + '.send_condition.threshold', 'float16');
-                    break;
-                case 'vb_triaxial_measurement-0':
-                    decoder.pullEnum(fieldId + '.range', enums.vb_range_v0);
-                    decoder.pull(fieldId + '.sensor_value_selection.rms_velocity', 'bool');
-                    decoder.pull(fieldId + '.sensor_value_selection.rms_acceleration', 'bool');
-                    decoder.pull(fieldId + '.sensor_value_selection.peak_acceleration', 'bool');
-                    decoder.pull(fieldId + '.sensor_value_selection.rms_envelope', 'bool');
-                    decoder.pull(fieldId + '.sensor_value_selection.peak_envelope', 'bool');
-                    decoder.pull(fieldId + '.f_min', 'pfloat15');
-                    decoder.pull(fieldId + '.f_max', 'pfloat15');
-                    decoder.pull(fieldId + '.f_min_envelope_filter', 'pfloat15');
-                    decoder.pull(fieldId + '.f_max_envelope_filter', 'pfloat15');
-                    decoder.pull(fieldId + '.enable_confirmed_message', 'bool');
-                    decoder.pullEnum(fieldId + '.send_condition.value_type', enums.vb_send_condition_v0);
-                    decoder.pull(fieldId + '.send_condition.threshold', 'float16');
-                    break;
-                case 'vb_statistics_x_rms_velocity-0':
-                    decoder.pullEnum(fieldId + '.range', enums.vb_range_v0);
-                    decoder.pull(fieldId + '.sample_speed_divider', 'uint8');
-                    decoder.pull(fieldId + '.f_min', 'pfloat15');
-                    decoder.pull(fieldId + '.f_max', 'pfloat15');
-                    break;
-                case 'vb_statistics_x_rms_acceleration-0':
-                    decoder.pullEnum(fieldId + '.range', enums.vb_range_v0);
-                    decoder.pull(fieldId + '.sample_speed_divider', 'uint8');
-                    decoder.pull(fieldId + '.f_min', 'pfloat15');
-                    decoder.pull(fieldId + '.f_max', 'pfloat15');
-                    break;
-                case 'vb_statistics_x_peak_acceleration-0':
-                    decoder.pullEnum(fieldId + '.range', enums.vb_range_v0);
-                    decoder.pull(fieldId + '.sample_speed_divider', 'uint8');
-                    decoder.pull(fieldId + '.f_min', 'pfloat15');
-                    decoder.pull(fieldId + '.f_max', 'pfloat15');
-                    break;
-                case 'vb_statistics_y_rms_velocity-0':
-                    decoder.pullEnum(fieldId + '.range', enums.vb_range_v0);
-                    decoder.pull(fieldId + '.sample_speed_divider', 'uint8');
-                    decoder.pull(fieldId + '.f_min', 'pfloat15');
-                    decoder.pull(fieldId + '.f_max', 'pfloat15');
-                    break;
-                case 'vb_statistics_y_rms_acceleration-0':
-                    decoder.pullEnum(fieldId + '.range', enums.vb_range_v0);
-                    decoder.pull(fieldId + '.sample_speed_divider', 'uint8');
-                    decoder.pull(fieldId + '.f_min', 'pfloat15');
-                    decoder.pull(fieldId + '.f_max', 'pfloat15');
-                    break;
-                case 'vb_statistics_y_peak_acceleration-0':
-                    decoder.pullEnum(fieldId + '.range', enums.vb_range_v0);
-                    decoder.pull(fieldId + '.sample_speed_divider', 'uint8');
-                    decoder.pull(fieldId + '.f_min', 'pfloat15');
-                    decoder.pull(fieldId + '.f_max', 'pfloat15');
-                    break;
-                case 'vb_statistics_z_rms_velocity-0':
-                    decoder.pullEnum(fieldId + '.range', enums.vb_range_v0);
-                    decoder.pull(fieldId + '.sample_speed_divider', 'uint8');
-                    decoder.pull(fieldId + '.f_min', 'pfloat15');
-                    decoder.pull(fieldId + '.f_max', 'pfloat15');
-                    break;
-                case 'vb_statistics_z_rms_acceleration-0':
-                    decoder.pullEnum(fieldId + '.range', enums.vb_range_v0);
-                    decoder.pull(fieldId + '.sample_speed_divider', 'uint8');
-                    decoder.pull(fieldId + '.f_min', 'pfloat15');
-                    decoder.pull(fieldId + '.f_max', 'pfloat15');
-                    break;
-                case 'vb_statistics_z_peak_acceleration-0':
-                    decoder.pullEnum(fieldId + '.range', enums.vb_range_v0);
-                    decoder.pull(fieldId + '.sample_speed_divider', 'uint8');
-                    decoder.pull(fieldId + '.f_min', 'pfloat15');
-                    decoder.pull(fieldId + '.f_max', 'pfloat15');
-                    break;
-                case 'vb_statistics_temperature-0':
-                    decoder.pullEnum(fieldId + '.range', enums.vb_range_v0);
-                    decoder.pull(fieldId + '.sample_speed_divider', 'uint8');
-                    decoder.pull(fieldId + '.f_min', 'pfloat15');
-                    decoder.pull(fieldId + '.f_max', 'pfloat15');
-                    break;
-                case 'vb_statistics-0':
-                    decoder.pullEnum(fieldId + '.range', enums.vb_range_v0);
-                    decoder.pull(fieldId + '.f_min', 'pfloat15');
-                    decoder.pull(fieldId + '.f_max', 'pfloat15');
-                    decoder.pull(fieldId + '.f_min_envelope_filter', 'pfloat15');
-                    decoder.pull(fieldId + '.f_max_envelope_filter', 'pfloat15');
-                    decoder.pull(fieldId + '.number_of_measurements', 'uint8');
-                    decoder.pull(fieldId + '.statistics_selection.x_rms_velocity', 'bool');
-                    decoder.pull(fieldId + '.statistics_selection.x_rms_acceleration', 'bool');
-                    decoder.pull(fieldId + '.statistics_selection.x_peak_acceleration', 'bool');
-                    decoder.pull(fieldId + '.statistics_selection.x_rms_envelope', 'bool');
-                    decoder.pull(fieldId + '.statistics_selection.x_peak_envelope', 'bool');
-                    decoder.pull(fieldId + '.statistics_selection.y_rms_velocity', 'bool');
-                    decoder.pull(fieldId + '.statistics_selection.y_rms_acceleration', 'bool');
-                    decoder.pull(fieldId + '.statistics_selection.y_peak_acceleration', 'bool');
-                    decoder.pull(fieldId + '.statistics_selection.y_rms_envelope', 'bool');
-                    decoder.pull(fieldId + '.statistics_selection.y_peak_envelope', 'bool');
-                    decoder.pull(fieldId + '.statistics_selection.z_rms_velocity', 'bool');
-                    decoder.pull(fieldId + '.statistics_selection.z_rms_acceleration', 'bool');
-                    decoder.pull(fieldId + '.statistics_selection.z_peak_acceleration', 'bool');
-                    decoder.pull(fieldId + '.statistics_selection.z_rms_envelope', 'bool');
-                    decoder.pull(fieldId + '.statistics_selection.z_peak_envelope', 'bool');
-                    decoder.pull(fieldId + '.statistics_selection.temperature', 'bool');
-                    decoder.pullEnum(fieldId + '.statistics_update_condition.value_type', enums.vb_send_condition_v0);
-                    decoder.pull(fieldId + '.statistics_update_condition.threshold', 'float16');
-                    break;
-                case 'vb_spectrum-0':
-                    decoder.pullEnum(fieldId + '.axis', enums.vb_axis_v0);
-                    decoder.pullEnum(fieldId + '.range', enums.vb_range_v0);
-                    decoder.pull(fieldId + '.sample_speed_divider', 'uint8');
-                    decoder.pull(fieldId + '.f_min', 'pfloat15');
-                    decoder.pull(fieldId + '.f_max', 'pfloat15');
-                    decoder.pullEnum(fieldId + '.spectrum_type', enums.vb_spectrum_type_v0);
-                    decoder.pull(fieldId + '.averaging', 'uint3');
-                    decoder.pull(fieldId + '.time_to_transmit_min', 'pfloat15');
-                    decoder.pullEnum(fieldId + '.send_condition.value_type', enums.vb_send_condition_v0);
-                    decoder.pull(fieldId + '.send_condition.threshold', 'float16');
-                    decoder.pullContext(fieldId + '.rfu', 'uint4');
-                    break;
-                case 'vb_spectrum-1':
-                    decoder.pullEnum(fieldId + '.axis', enums.vb_axis_v0);
-                    decoder.pullEnum(fieldId + '.range', enums.vb_range_v0);
-                    decoder.pull(fieldId + '.num_spectral_lines', 'uint14');
-                    decoder.pull(fieldId + '.f_min', 'pfloat15');
-                    decoder.pull(fieldId + '.f_max', 'pfloat15');
-                    decoder.pull(fieldId + '.f_min_envelope_filter', 'pfloat15');
-                    decoder.pull(fieldId + '.f_max_envelope_filter', 'pfloat15');
-                    decoder.pullEnum(fieldId + '.spectrum_type', enums.vb_spectrum_type_v0);
-                    decoder.pull(fieldId + '.averaging', 'uint3');
-                    decoder.pull(fieldId + '.time_to_transmit_min', 'pfloat15');
-                    decoder.pullEnum(fieldId + '.send_condition.value_type', enums.vb_send_condition_v0);
-                    decoder.pull(fieldId + '.send_condition.threshold', 'float16');
-                    decoder.pull(fieldId + '.send_condition.hold_off_hours', 'uint10');
-                    break;
-                case 'vb_machine_fault_indicator-0':
-                    decoder.pullEnum(fieldId + '.axis', enums.vb_config_axis_v0);
-                    decoder.pullEnum(fieldId + '.range', enums.vb_range_v0);
-                    decoder.pull(fieldId + '.sample_speed_divider', 'uint8');
-                    decoder.pull(fieldId + '.f_min', 'pfloat15');
-                    decoder.pull(fieldId + '.f_max', 'pfloat15');
-                    decoder.pullEnum(fieldId + '.fault_type', enums.vb_fault_type_v0);
-                    decoder.pullEnum(fieldId + '.send_condition.value_type', enums.vb_send_condition_v0);
-                    decoder.pull(fieldId + '.send_condition.threshold', 'float16');
-                    break;
-                case 'vb_machine_fault_indicator-1':
-                    decoder.pull(fieldId + '.enable_spectrum_on_fault', 'bool');
-                    decoder.pull(fieldId + '.spectrum_hold_off_hours', 'uint10');
-                    decoder.pull(fieldId + '.spectrum_time_to_transmit_min', 'pfloat15');
-                    decoder.pullEnum(fieldId + '.axis', enums.vb_config_axis_v0);
-                    decoder.pullEnum(fieldId + '.range', enums.vb_range_v0);
-                    decoder.pull(fieldId + '.f_min', 'pfloat15');
-                    decoder.pull(fieldId + '.f_max', 'pfloat15');
-                    decoder.pull(fieldId + '.f_min_envelope_filter', 'pfloat15');
-                    decoder.pull(fieldId + '.f_max_envelope_filter', 'pfloat15');
-                    decoder.pull(fieldId + '.machine_fault_selection.common_faults', 'bool');
-                    decoder.pull(fieldId + '.machine_fault_selection.bearing_faults', 'bool');
-                    decoder.pullEnum(fieldId + '.send_condition.value_type', enums.vb_send_condition_v0);
-                    decoder.pull(fieldId + '.send_condition.threshold', 'float16');
-                    break;
-                case 'vb_time_waveform-0':
-                    decoder.pullEnum(fieldId + '.axis', enums.vb_axis_v0);
-                    decoder.pullEnum(fieldId + '.range', enums.vb_range_v0);
-                    decoder.pull(fieldId + '.f_min', 'pfloat15');
-                    decoder.pull(fieldId + '.f_max', 'pfloat15');
-                    decoder.pull(fieldId + '.number_of_samples', 'uint14');
-                    decoder.pull(fieldId + '.time_to_transmit_min', 'pfloat15');
-                    decoder.pullEnum(fieldId + '.send_condition.value_type', enums.vb_send_condition_v0);
-                    decoder.pull(fieldId + '.send_condition.threshold', 'float16');
-                    decoder.pull(fieldId + '.send_condition.hold_off_hours', 'uint10');
-                    break;
-                case 'sts_measurement-0':
-                    decoder.pull(fieldId + '.f_min', 'float32');
-                    decoder.pull(fieldId + '.f_max', 'float32');
-                    decoder.pull(fieldId + '.blocked_state_holdoff_hours', 'uint10');
-                    decoder.pull(fieldId + '.enable_confirmed_message', 'bool');
-                    break;
-            }
-            break;
+    var group = configGroups[groupName];
+    if (group !== undefined) {
+        var configType = decoder.pullEnumWithId(fieldId + '.type', enumByName[group[0]]);
+        var configVersion = decoder.pull(fieldId + '.version', group[1]);
+        var configKey = configType.name + '-' + configVersion;
+        if (group[3].indexOf(configKey) < 0) {
+            throw new Error("Unknown ".concat(groupName, " type: ").concat(configType.name, " (").concat(configType.id, "), version: ").concat(configVersion));
         }
-        case 'device_configuration': {
-            var configType = decoder.pullEnum(fieldId + '.type', enums.device_configuration_type_v0);
-            var configVersion = decoder.pull(fieldId + '.version', 'uint4');
-            switch (configType + '-' + configVersion) {
-                case 'schedule-0':
-                    decoder.pullEnum(fieldId + '.command', enums.schedule_set_command_v0);
-                    decoder.pull(fieldId + '.timing', 'timing');
-                    decoder.pull(fieldId + '.triggered_on_button_press', 'bool');
-                    decoder.pull(fieldId + '.send', 'bool');
-                    decoder.pullContext(fieldId + '.rfu', 'uint6');
-                    decoder.pull(fieldId + '.settings', 'schedule_settings');
-                    break;
-                case 'transmitter-0':
-                    decoder.pull(fieldId + '.allow_deactivation', 'bool');
-                    decoder.pull(fieldId + '.require_sensor_pairing', 'bool');
-                    decoder.pull(fieldId + '.enable_class_b', 'bool');
-                    decoder.pull(fieldId + '.time_synchronization_interval_days', 'uint3');
-                    decoder.pull(fieldId + '.fragmented_uplink_redundancy_percent', 'uint8');
-                    decoder.pullContext(fieldId + '.rfu', 'uint2');
-                    break;
-                case 'vb_alert-0':
-                    decoder.pull(fieldId + '.enable_confirmed_alert', 'bool');
-                    decoder.pull(fieldId + '.enable_spectrum_on_alert', 'bool');
-                    decoder.pullEnum(fieldId + '.spectrum_type', enums.vb_spectrum_type_v0);
-                    decoder.pull(fieldId + '.time_to_transmit_min', 'pfloat15');
-                    decoder.pull(fieldId + '.hold_off_hours', 'uint10');
-                    decoder.pullEnum(fieldId + '.alert_0.selection', enums.vb_alert_selection_v0);
-                    decoder.pull(fieldId + '.alert_0.threshold', 'float16');
-                    decoder.pull(fieldId + '.alert_0.hysteresis', 'pfloat15');
-                    decoder.pullEnum(fieldId + '.alert_1.selection', enums.vb_alert_selection_v0);
-                    decoder.pull(fieldId + '.alert_1.threshold', 'float16');
-                    decoder.pull(fieldId + '.alert_1.hysteresis', 'pfloat15');
-                    decoder.pullEnum(fieldId + '.alert_2.selection', enums.vb_alert_selection_v0);
-                    decoder.pull(fieldId + '.alert_2.threshold', 'float16');
-                    decoder.pull(fieldId + '.alert_2.hysteresis', 'pfloat15');
-                    decoder.pullEnum(fieldId + '.alert_3.selection', enums.vb_alert_selection_v0);
-                    decoder.pull(fieldId + '.alert_3.threshold', 'float16');
-                    decoder.pull(fieldId + '.alert_3.hysteresis', 'pfloat15');
-                    decoder.pullEnum(fieldId + '.alert_4.selection', enums.vb_alert_selection_v0);
-                    decoder.pull(fieldId + '.alert_4.threshold', 'float16');
-                    decoder.pull(fieldId + '.alert_4.hysteresis', 'pfloat15');
-                    decoder.pullEnum(fieldId + '.alert_5.selection', enums.vb_alert_selection_v0);
-                    decoder.pull(fieldId + '.alert_5.threshold', 'float16');
-                    decoder.pull(fieldId + '.alert_5.hysteresis', 'pfloat15');
-                    decoder.pullEnum(fieldId + '.alert_6.selection', enums.vb_alert_selection_v0);
-                    decoder.pull(fieldId + '.alert_6.threshold', 'float16');
-                    decoder.pull(fieldId + '.alert_6.hysteresis', 'pfloat15');
-                    decoder.pullEnum(fieldId + '.alert_7.selection', enums.vb_alert_selection_v0);
-                    decoder.pull(fieldId + '.alert_7.threshold', 'float16');
-                    decoder.pull(fieldId + '.alert_7.hysteresis', 'pfloat15');
-                    decoder.pullContext(fieldId + '.rfu', 'uint6');
-                    break;
-                case 'vb_alert-1':
-                    decoder.pull(fieldId + '.enable_confirmed_alert', 'bool');
-                    decoder.pull(fieldId + '.enable_spectrum_on_alert', 'bool');
-                    decoder.pullEnum(fieldId + '.spectrum_type', enums.vb_spectrum_type_v0);
-                    decoder.pull(fieldId + '.time_to_transmit_min', 'pfloat15');
-                    decoder.pull(fieldId + '.hold_off_hours', 'uint10');
-                    decoder.pull(fieldId + '.num_spectral_lines', 'uint14');
-                    decoder.pullEnum(fieldId + '.alert_0.selection', enums.vb_alert_selection_v1);
-                    decoder.pull(fieldId + '.alert_0.threshold', 'float16');
-                    decoder.pull(fieldId + '.alert_0.hysteresis', 'pfloat15');
-                    decoder.pullEnum(fieldId + '.alert_1.selection', enums.vb_alert_selection_v1);
-                    decoder.pull(fieldId + '.alert_1.threshold', 'float16');
-                    decoder.pull(fieldId + '.alert_1.hysteresis', 'pfloat15');
-                    decoder.pullEnum(fieldId + '.alert_2.selection', enums.vb_alert_selection_v1);
-                    decoder.pull(fieldId + '.alert_2.threshold', 'float16');
-                    decoder.pull(fieldId + '.alert_2.hysteresis', 'pfloat15');
-                    decoder.pullEnum(fieldId + '.alert_3.selection', enums.vb_alert_selection_v1);
-                    decoder.pull(fieldId + '.alert_3.threshold', 'float16');
-                    decoder.pull(fieldId + '.alert_3.hysteresis', 'pfloat15');
-                    decoder.pullEnum(fieldId + '.alert_4.selection', enums.vb_alert_selection_v1);
-                    decoder.pull(fieldId + '.alert_4.threshold', 'float16');
-                    decoder.pull(fieldId + '.alert_4.hysteresis', 'pfloat15');
-                    decoder.pullEnum(fieldId + '.alert_5.selection', enums.vb_alert_selection_v1);
-                    decoder.pull(fieldId + '.alert_5.threshold', 'float16');
-                    decoder.pull(fieldId + '.alert_5.hysteresis', 'pfloat15');
-                    decoder.pullEnum(fieldId + '.alert_6.selection', enums.vb_alert_selection_v1);
-                    decoder.pull(fieldId + '.alert_6.threshold', 'float16');
-                    decoder.pull(fieldId + '.alert_6.hysteresis', 'pfloat15');
-                    decoder.pullEnum(fieldId + '.alert_7.selection', enums.vb_alert_selection_v1);
-                    decoder.pull(fieldId + '.alert_7.threshold', 'float16');
-                    decoder.pull(fieldId + '.alert_7.hysteresis', 'pfloat15');
-                    decoder.pullContext(fieldId + '.rfu', 'uint6');
-                    break;
-                case 'vb_spectrum_alert-0':
-                    decoder.pull(fieldId + '.enable_confirmed_alert', 'bool');
-                    decoder.pull(fieldId + '.enable_spectrum_on_alert', 'bool');
-                    decoder.pull(fieldId + '.time_to_transmit_min', 'pfloat15');
-                    decoder.pull(fieldId + '.hold_off_hours', 'uint10');
-                    decoder.pullEnum(fieldId + '.alert_0.selection', enums.vb_spectrum_alert_selection_v0);
-                    decoder.pull(fieldId + '.alert_0.threshold', 'pfloat15');
-                    decoder.pull(fieldId + '.alert_0.hysteresis', 'pfloat15');
-                    decoder.pull(fieldId + '.alert_0.f_min', 'pfloat15');
-                    decoder.pull(fieldId + '.alert_0.f_max', 'pfloat15');
-                    decoder.pullEnum(fieldId + '.alert_1.selection', enums.vb_spectrum_alert_selection_v0);
-                    decoder.pull(fieldId + '.alert_1.threshold', 'pfloat15');
-                    decoder.pull(fieldId + '.alert_1.hysteresis', 'pfloat15');
-                    decoder.pull(fieldId + '.alert_1.f_min', 'pfloat15');
-                    decoder.pull(fieldId + '.alert_1.f_max', 'pfloat15');
-                    decoder.pullEnum(fieldId + '.alert_2.selection', enums.vb_spectrum_alert_selection_v0);
-                    decoder.pull(fieldId + '.alert_2.threshold', 'pfloat15');
-                    decoder.pull(fieldId + '.alert_2.hysteresis', 'pfloat15');
-                    decoder.pull(fieldId + '.alert_2.f_min', 'pfloat15');
-                    decoder.pull(fieldId + '.alert_2.f_max', 'pfloat15');
-                    decoder.pullEnum(fieldId + '.alert_3.selection', enums.vb_spectrum_alert_selection_v0);
-                    decoder.pull(fieldId + '.alert_3.threshold', 'pfloat15');
-                    decoder.pull(fieldId + '.alert_3.hysteresis', 'pfloat15');
-                    decoder.pull(fieldId + '.alert_3.f_min', 'pfloat15');
-                    decoder.pull(fieldId + '.alert_3.f_max', 'pfloat15');
-                    decoder.pullEnum(fieldId + '.alert_4.selection', enums.vb_spectrum_alert_selection_v0);
-                    decoder.pull(fieldId + '.alert_4.threshold', 'pfloat15');
-                    decoder.pull(fieldId + '.alert_4.hysteresis', 'pfloat15');
-                    decoder.pull(fieldId + '.alert_4.f_min', 'pfloat15');
-                    decoder.pull(fieldId + '.alert_4.f_max', 'pfloat15');
-                    break;
-                case 'vb_asset-0':
-                    decoder.pull(fieldId + '.rpm_min', 'uint16');
-                    decoder.pull(fieldId + '.rpm_max', 'uint16');
-                    break;
-                case 'sts_calibration-0':
-                    decoder.pullEnum(fieldId + '.command', enums.sts_calibration_command_v0);
-                    decoder.pull(fieldId + '.spl_db_leaking_threshold', 'float16');
-                    decoder.pull(fieldId + '.temperature_difference_threshold_blocked', 'uint8');
-                    decoder.pull(fieldId + '.f_min', 'uint7');
-                    decoder.pull(fieldId + '.f_max', 'uint7');
-                    break;
+        var fields = configFields[configKey];
+        for (var i = 0; i < fields.length; i++) {
+            var path = fieldId + '.' + fields[i][0];
+            var type = fields[i][1];
+            var flags = fields[i][2];
+            if (flags & 1) {
+                decoder.pullEnum(path, enumByName[type]);
             }
-            break;
+            else if (flags & 2) {
+                decodeConfig(path, type, decoder);
+            }
+            else if (flags & 4) {
+                decoder.pullHex(path, type);
+            }
+            else if (flags & 8) {
+                decoder.pullContext(path, type);
+            }
+            else {
+                decoder.pull(path, type);
+            }
         }
-        default:
     }
     return decoder.getResult();
 }
 function encodeConfig(encoder, fieldId, configGroup) {
     var configVersion = encoder.getValue(fieldId + '.version');
     var configType = encoder.getValue(fieldId + '.type');
-    switch (configGroup) {
-        case 'schedule_settings': {
-            encoder.pushEnum(fieldId + '.type', enums.schedule_type_v0);
-            encoder.writeBits(configVersion, 4);
-            break;
-        }
-        case 'device_configuration': {
-            encoder.pushEnum(fieldId + '.type', enums.device_configuration_type_v0);
-            encoder.writeBits(configVersion, 4);
-            break;
-        }
-        default:
-            throw new Error("Unknown configuration group: ".concat(configGroup));
+    var group = configGroups[configGroup];
+    if (group === undefined) {
+        throw new Error("Unknown configuration group: ".concat(configGroup));
     }
-    switch (configType + '-' + configVersion) {
-        case 'transmitter_status-0': {
-            break;
+    encoder.pushEnum(fieldId + '.type', enumByName[group[0]]);
+    encoder.writeBits(configVersion, group[2]);
+    var fields = configFields[configType + '-' + configVersion];
+    if (fields === undefined) {
+        throw new Error("Unknown configuration: ".concat(configType, " version: ").concat(configVersion));
+    }
+    for (var i = 0; i < fields.length; i++) {
+        var id = fields[i][0];
+        var type = fields[i][1];
+        var flags = fields[i][2];
+        if (flags & 8 && flags & 1) {
+            encoder.pushEnum(fieldId + id, enumByName[type]);
         }
-        case 'transmitter_status-1': {
-            break;
+        else if (flags & 8) {
+            encoder.pushContext(fieldId + id, type);
         }
-        case 'transmitter_battery-0': {
-            break;
+        else if (flags & 16) {
+            throw new Error('Encoding of downlink[] is not supported');
         }
-        case 'transmitter_battery-1': {
-            break;
+        else if (flags & 1) {
+            encoder.pushEnum(fieldId + '.' + id, enumByName[type]);
         }
-        case 'vb_measurement-0': {
-            encoder.pushEnum(fieldId + '.axis', enums.vb_config_axis_v0);
-            encoder.pushEnum(fieldId + '.range', enums.vb_range_v0);
-            encoder.pushType(fieldId + '.sample_speed_divider', 'uint8');
-            encoder.pushType(fieldId + '.f_min', 'pfloat15');
-            encoder.pushType(fieldId + '.f_max', 'pfloat15');
-            encoder.pushType(fieldId + '.enable_confirmed_message', 'bool');
-            encoder.pushEnum(fieldId + '.send_condition.value_type', enums.vb_send_condition_v0);
-            encoder.pushType(fieldId + '.send_condition.threshold', 'float16');
-            break;
+        else if (flags & 2) {
+            encodeConfig(encoder, fieldId + '.' + id, type);
         }
-        case 'vb_measurement-1': {
-            encoder.pushEnum(fieldId + '.axis', enums.vb_config_axis_v0);
-            encoder.pushEnum(fieldId + '.range', enums.vb_range_v0);
-            encoder.pushType(fieldId + '.f_min', 'pfloat15');
-            encoder.pushType(fieldId + '.f_max', 'pfloat15');
-            encoder.pushType(fieldId + '.enable_confirmed_message', 'bool');
-            encoder.pushEnum(fieldId + '.send_condition.value_type', enums.vb_send_condition_v0);
-            encoder.pushType(fieldId + '.send_condition.threshold', 'float16');
-            break;
+        else {
+            encoder.pushType(fieldId + '.' + id, type);
         }
-        case 'vb_measurement_envelope-0': {
-            encoder.pushEnum(fieldId + '.axis', enums.vb_config_axis_v0);
-            encoder.pushEnum(fieldId + '.range', enums.vb_range_v0);
-            encoder.pushType(fieldId + '.f_min', 'pfloat15');
-            encoder.pushType(fieldId + '.f_max', 'pfloat15');
-            encoder.pushType(fieldId + '.f_min_envelope_filter', 'pfloat15');
-            encoder.pushType(fieldId + '.f_max_envelope_filter', 'pfloat15');
-            encoder.pushType(fieldId + '.enable_confirmed_message', 'bool');
-            encoder.pushEnum(fieldId + '.send_condition.value_type', enums.vb_send_condition_v0);
-            encoder.pushType(fieldId + '.send_condition.threshold', 'float16');
-            break;
-        }
-        case 'vb_triaxial_measurement-0': {
-            encoder.pushEnum(fieldId + '.range', enums.vb_range_v0);
-            encoder.pushType(fieldId + '.sensor_value_selection.rms_velocity', 'bool');
-            encoder.pushType(fieldId + '.sensor_value_selection.rms_acceleration', 'bool');
-            encoder.pushType(fieldId + '.sensor_value_selection.peak_acceleration', 'bool');
-            encoder.pushType(fieldId + '.sensor_value_selection.rms_envelope', 'bool');
-            encoder.pushType(fieldId + '.sensor_value_selection.peak_envelope', 'bool');
-            encoder.pushType(fieldId + '.f_min', 'pfloat15');
-            encoder.pushType(fieldId + '.f_max', 'pfloat15');
-            encoder.pushType(fieldId + '.f_min_envelope_filter', 'pfloat15');
-            encoder.pushType(fieldId + '.f_max_envelope_filter', 'pfloat15');
-            encoder.pushType(fieldId + '.enable_confirmed_message', 'bool');
-            encoder.pushEnum(fieldId + '.send_condition.value_type', enums.vb_send_condition_v0);
-            encoder.pushType(fieldId + '.send_condition.threshold', 'float16');
-            break;
-        }
-        case 'vb_statistics_x_rms_velocity-0': {
-            encoder.pushEnum(fieldId + '.range', enums.vb_range_v0);
-            encoder.pushType(fieldId + '.sample_speed_divider', 'uint8');
-            encoder.pushType(fieldId + '.f_min', 'pfloat15');
-            encoder.pushType(fieldId + '.f_max', 'pfloat15');
-            break;
-        }
-        case 'vb_statistics_x_rms_acceleration-0': {
-            encoder.pushEnum(fieldId + '.range', enums.vb_range_v0);
-            encoder.pushType(fieldId + '.sample_speed_divider', 'uint8');
-            encoder.pushType(fieldId + '.f_min', 'pfloat15');
-            encoder.pushType(fieldId + '.f_max', 'pfloat15');
-            break;
-        }
-        case 'vb_statistics_x_peak_acceleration-0': {
-            encoder.pushEnum(fieldId + '.range', enums.vb_range_v0);
-            encoder.pushType(fieldId + '.sample_speed_divider', 'uint8');
-            encoder.pushType(fieldId + '.f_min', 'pfloat15');
-            encoder.pushType(fieldId + '.f_max', 'pfloat15');
-            break;
-        }
-        case 'vb_statistics_y_rms_velocity-0': {
-            encoder.pushEnum(fieldId + '.range', enums.vb_range_v0);
-            encoder.pushType(fieldId + '.sample_speed_divider', 'uint8');
-            encoder.pushType(fieldId + '.f_min', 'pfloat15');
-            encoder.pushType(fieldId + '.f_max', 'pfloat15');
-            break;
-        }
-        case 'vb_statistics_y_rms_acceleration-0': {
-            encoder.pushEnum(fieldId + '.range', enums.vb_range_v0);
-            encoder.pushType(fieldId + '.sample_speed_divider', 'uint8');
-            encoder.pushType(fieldId + '.f_min', 'pfloat15');
-            encoder.pushType(fieldId + '.f_max', 'pfloat15');
-            break;
-        }
-        case 'vb_statistics_y_peak_acceleration-0': {
-            encoder.pushEnum(fieldId + '.range', enums.vb_range_v0);
-            encoder.pushType(fieldId + '.sample_speed_divider', 'uint8');
-            encoder.pushType(fieldId + '.f_min', 'pfloat15');
-            encoder.pushType(fieldId + '.f_max', 'pfloat15');
-            break;
-        }
-        case 'vb_statistics_z_rms_velocity-0': {
-            encoder.pushEnum(fieldId + '.range', enums.vb_range_v0);
-            encoder.pushType(fieldId + '.sample_speed_divider', 'uint8');
-            encoder.pushType(fieldId + '.f_min', 'pfloat15');
-            encoder.pushType(fieldId + '.f_max', 'pfloat15');
-            break;
-        }
-        case 'vb_statistics_z_rms_acceleration-0': {
-            encoder.pushEnum(fieldId + '.range', enums.vb_range_v0);
-            encoder.pushType(fieldId + '.sample_speed_divider', 'uint8');
-            encoder.pushType(fieldId + '.f_min', 'pfloat15');
-            encoder.pushType(fieldId + '.f_max', 'pfloat15');
-            break;
-        }
-        case 'vb_statistics_z_peak_acceleration-0': {
-            encoder.pushEnum(fieldId + '.range', enums.vb_range_v0);
-            encoder.pushType(fieldId + '.sample_speed_divider', 'uint8');
-            encoder.pushType(fieldId + '.f_min', 'pfloat15');
-            encoder.pushType(fieldId + '.f_max', 'pfloat15');
-            break;
-        }
-        case 'vb_statistics_temperature-0': {
-            encoder.pushEnum(fieldId + '.range', enums.vb_range_v0);
-            encoder.pushType(fieldId + '.sample_speed_divider', 'uint8');
-            encoder.pushType(fieldId + '.f_min', 'pfloat15');
-            encoder.pushType(fieldId + '.f_max', 'pfloat15');
-            break;
-        }
-        case 'vb_statistics-0': {
-            encoder.pushEnum(fieldId + '.range', enums.vb_range_v0);
-            encoder.pushType(fieldId + '.f_min', 'pfloat15');
-            encoder.pushType(fieldId + '.f_max', 'pfloat15');
-            encoder.pushType(fieldId + '.f_min_envelope_filter', 'pfloat15');
-            encoder.pushType(fieldId + '.f_max_envelope_filter', 'pfloat15');
-            encoder.pushType(fieldId + '.number_of_measurements', 'uint8');
-            encoder.pushType(fieldId + '.statistics_selection.x_rms_velocity', 'bool');
-            encoder.pushType(fieldId + '.statistics_selection.x_rms_acceleration', 'bool');
-            encoder.pushType(fieldId + '.statistics_selection.x_peak_acceleration', 'bool');
-            encoder.pushType(fieldId + '.statistics_selection.x_rms_envelope', 'bool');
-            encoder.pushType(fieldId + '.statistics_selection.x_peak_envelope', 'bool');
-            encoder.pushType(fieldId + '.statistics_selection.y_rms_velocity', 'bool');
-            encoder.pushType(fieldId + '.statistics_selection.y_rms_acceleration', 'bool');
-            encoder.pushType(fieldId + '.statistics_selection.y_peak_acceleration', 'bool');
-            encoder.pushType(fieldId + '.statistics_selection.y_rms_envelope', 'bool');
-            encoder.pushType(fieldId + '.statistics_selection.y_peak_envelope', 'bool');
-            encoder.pushType(fieldId + '.statistics_selection.z_rms_velocity', 'bool');
-            encoder.pushType(fieldId + '.statistics_selection.z_rms_acceleration', 'bool');
-            encoder.pushType(fieldId + '.statistics_selection.z_peak_acceleration', 'bool');
-            encoder.pushType(fieldId + '.statistics_selection.z_rms_envelope', 'bool');
-            encoder.pushType(fieldId + '.statistics_selection.z_peak_envelope', 'bool');
-            encoder.pushType(fieldId + '.statistics_selection.temperature', 'bool');
-            encoder.pushEnum(fieldId + '.statistics_update_condition.value_type', enums.vb_send_condition_v0);
-            encoder.pushType(fieldId + '.statistics_update_condition.threshold', 'float16');
-            break;
-        }
-        case 'vb_spectrum-0': {
-            encoder.pushEnum(fieldId + '.axis', enums.vb_axis_v0);
-            encoder.pushEnum(fieldId + '.range', enums.vb_range_v0);
-            encoder.pushType(fieldId + '.sample_speed_divider', 'uint8');
-            encoder.pushType(fieldId + '.f_min', 'pfloat15');
-            encoder.pushType(fieldId + '.f_max', 'pfloat15');
-            encoder.pushEnum(fieldId + '.spectrum_type', enums.vb_spectrum_type_v0);
-            encoder.pushType(fieldId + '.averaging', 'uint3');
-            encoder.pushType(fieldId + '.time_to_transmit_min', 'pfloat15');
-            encoder.pushEnum(fieldId + '.send_condition.value_type', enums.vb_send_condition_v0);
-            encoder.pushType(fieldId + '.send_condition.threshold', 'float16');
-            encoder.pushContext(fieldId + 'rfu', 'uint4');
-            break;
-        }
-        case 'vb_spectrum-1': {
-            encoder.pushEnum(fieldId + '.axis', enums.vb_axis_v0);
-            encoder.pushEnum(fieldId + '.range', enums.vb_range_v0);
-            encoder.pushType(fieldId + '.num_spectral_lines', 'uint14');
-            encoder.pushType(fieldId + '.f_min', 'pfloat15');
-            encoder.pushType(fieldId + '.f_max', 'pfloat15');
-            encoder.pushType(fieldId + '.f_min_envelope_filter', 'pfloat15');
-            encoder.pushType(fieldId + '.f_max_envelope_filter', 'pfloat15');
-            encoder.pushEnum(fieldId + '.spectrum_type', enums.vb_spectrum_type_v0);
-            encoder.pushType(fieldId + '.averaging', 'uint3');
-            encoder.pushType(fieldId + '.time_to_transmit_min', 'pfloat15');
-            encoder.pushEnum(fieldId + '.send_condition.value_type', enums.vb_send_condition_v0);
-            encoder.pushType(fieldId + '.send_condition.threshold', 'float16');
-            encoder.pushType(fieldId + '.send_condition.hold_off_hours', 'uint10');
-            break;
-        }
-        case 'vb_machine_fault_indicator-0': {
-            encoder.pushEnum(fieldId + '.axis', enums.vb_config_axis_v0);
-            encoder.pushEnum(fieldId + '.range', enums.vb_range_v0);
-            encoder.pushType(fieldId + '.sample_speed_divider', 'uint8');
-            encoder.pushType(fieldId + '.f_min', 'pfloat15');
-            encoder.pushType(fieldId + '.f_max', 'pfloat15');
-            encoder.pushEnum(fieldId + '.fault_type', enums.vb_fault_type_v0);
-            encoder.pushEnum(fieldId + '.send_condition.value_type', enums.vb_send_condition_v0);
-            encoder.pushType(fieldId + '.send_condition.threshold', 'float16');
-            break;
-        }
-        case 'vb_machine_fault_indicator-1': {
-            encoder.pushType(fieldId + '.enable_spectrum_on_fault', 'bool');
-            encoder.pushType(fieldId + '.spectrum_hold_off_hours', 'uint10');
-            encoder.pushType(fieldId + '.spectrum_time_to_transmit_min', 'pfloat15');
-            encoder.pushEnum(fieldId + '.axis', enums.vb_config_axis_v0);
-            encoder.pushEnum(fieldId + '.range', enums.vb_range_v0);
-            encoder.pushType(fieldId + '.f_min', 'pfloat15');
-            encoder.pushType(fieldId + '.f_max', 'pfloat15');
-            encoder.pushType(fieldId + '.f_min_envelope_filter', 'pfloat15');
-            encoder.pushType(fieldId + '.f_max_envelope_filter', 'pfloat15');
-            encoder.pushType(fieldId + '.machine_fault_selection.common_faults', 'bool');
-            encoder.pushType(fieldId + '.machine_fault_selection.bearing_faults', 'bool');
-            encoder.pushEnum(fieldId + '.send_condition.value_type', enums.vb_send_condition_v0);
-            encoder.pushType(fieldId + '.send_condition.threshold', 'float16');
-            break;
-        }
-        case 'vb_time_waveform-0': {
-            encoder.pushEnum(fieldId + '.axis', enums.vb_axis_v0);
-            encoder.pushEnum(fieldId + '.range', enums.vb_range_v0);
-            encoder.pushType(fieldId + '.f_min', 'pfloat15');
-            encoder.pushType(fieldId + '.f_max', 'pfloat15');
-            encoder.pushType(fieldId + '.number_of_samples', 'uint14');
-            encoder.pushType(fieldId + '.time_to_transmit_min', 'pfloat15');
-            encoder.pushEnum(fieldId + '.send_condition.value_type', enums.vb_send_condition_v0);
-            encoder.pushType(fieldId + '.send_condition.threshold', 'float16');
-            encoder.pushType(fieldId + '.send_condition.hold_off_hours', 'uint10');
-            break;
-        }
-        case 'sts_measurement-0': {
-            encoder.pushType(fieldId + '.f_min', 'float32');
-            encoder.pushType(fieldId + '.f_max', 'float32');
-            encoder.pushType(fieldId + '.blocked_state_holdoff_hours', 'uint10');
-            encoder.pushType(fieldId + '.enable_confirmed_message', 'bool');
-            break;
-        }
-        case 'schedule-0': {
-            encoder.pushEnum(fieldId + '.command', enums.schedule_set_command_v0);
-            encoder.pushType(fieldId + '.timing', 'timing');
-            encoder.pushType(fieldId + '.triggered_on_button_press', 'bool');
-            encoder.pushType(fieldId + '.send', 'bool');
-            encoder.pushContext(fieldId + 'rfu', 'uint6');
-            encodeConfig(encoder, fieldId + '.settings', 'schedule_settings');
-            break;
-        }
-        case 'transmitter-0': {
-            encoder.pushType(fieldId + '.allow_deactivation', 'bool');
-            encoder.pushType(fieldId + '.require_sensor_pairing', 'bool');
-            encoder.pushType(fieldId + '.enable_class_b', 'bool');
-            encoder.pushType(fieldId + '.time_synchronization_interval_days', 'uint3');
-            encoder.pushType(fieldId + '.fragmented_uplink_redundancy_percent', 'uint8');
-            encoder.pushContext(fieldId + 'rfu', 'uint2');
-            break;
-        }
-        case 'vb_alert-0': {
-            encoder.pushType(fieldId + '.enable_confirmed_alert', 'bool');
-            encoder.pushType(fieldId + '.enable_spectrum_on_alert', 'bool');
-            encoder.pushEnum(fieldId + '.spectrum_type', enums.vb_spectrum_type_v0);
-            encoder.pushType(fieldId + '.time_to_transmit_min', 'pfloat15');
-            encoder.pushType(fieldId + '.hold_off_hours', 'uint10');
-            encoder.pushEnum(fieldId + '.alert_0.selection', enums.vb_alert_selection_v0);
-            encoder.pushType(fieldId + '.alert_0.threshold', 'float16');
-            encoder.pushType(fieldId + '.alert_0.hysteresis', 'pfloat15');
-            encoder.pushEnum(fieldId + '.alert_1.selection', enums.vb_alert_selection_v0);
-            encoder.pushType(fieldId + '.alert_1.threshold', 'float16');
-            encoder.pushType(fieldId + '.alert_1.hysteresis', 'pfloat15');
-            encoder.pushEnum(fieldId + '.alert_2.selection', enums.vb_alert_selection_v0);
-            encoder.pushType(fieldId + '.alert_2.threshold', 'float16');
-            encoder.pushType(fieldId + '.alert_2.hysteresis', 'pfloat15');
-            encoder.pushEnum(fieldId + '.alert_3.selection', enums.vb_alert_selection_v0);
-            encoder.pushType(fieldId + '.alert_3.threshold', 'float16');
-            encoder.pushType(fieldId + '.alert_3.hysteresis', 'pfloat15');
-            encoder.pushEnum(fieldId + '.alert_4.selection', enums.vb_alert_selection_v0);
-            encoder.pushType(fieldId + '.alert_4.threshold', 'float16');
-            encoder.pushType(fieldId + '.alert_4.hysteresis', 'pfloat15');
-            encoder.pushEnum(fieldId + '.alert_5.selection', enums.vb_alert_selection_v0);
-            encoder.pushType(fieldId + '.alert_5.threshold', 'float16');
-            encoder.pushType(fieldId + '.alert_5.hysteresis', 'pfloat15');
-            encoder.pushEnum(fieldId + '.alert_6.selection', enums.vb_alert_selection_v0);
-            encoder.pushType(fieldId + '.alert_6.threshold', 'float16');
-            encoder.pushType(fieldId + '.alert_6.hysteresis', 'pfloat15');
-            encoder.pushEnum(fieldId + '.alert_7.selection', enums.vb_alert_selection_v0);
-            encoder.pushType(fieldId + '.alert_7.threshold', 'float16');
-            encoder.pushType(fieldId + '.alert_7.hysteresis', 'pfloat15');
-            encoder.pushContext(fieldId + 'rfu', 'uint6');
-            break;
-        }
-        case 'vb_alert-1': {
-            encoder.pushType(fieldId + '.enable_confirmed_alert', 'bool');
-            encoder.pushType(fieldId + '.enable_spectrum_on_alert', 'bool');
-            encoder.pushEnum(fieldId + '.spectrum_type', enums.vb_spectrum_type_v0);
-            encoder.pushType(fieldId + '.time_to_transmit_min', 'pfloat15');
-            encoder.pushType(fieldId + '.hold_off_hours', 'uint10');
-            encoder.pushType(fieldId + '.num_spectral_lines', 'uint14');
-            encoder.pushEnum(fieldId + '.alert_0.selection', enums.vb_alert_selection_v1);
-            encoder.pushType(fieldId + '.alert_0.threshold', 'float16');
-            encoder.pushType(fieldId + '.alert_0.hysteresis', 'pfloat15');
-            encoder.pushEnum(fieldId + '.alert_1.selection', enums.vb_alert_selection_v1);
-            encoder.pushType(fieldId + '.alert_1.threshold', 'float16');
-            encoder.pushType(fieldId + '.alert_1.hysteresis', 'pfloat15');
-            encoder.pushEnum(fieldId + '.alert_2.selection', enums.vb_alert_selection_v1);
-            encoder.pushType(fieldId + '.alert_2.threshold', 'float16');
-            encoder.pushType(fieldId + '.alert_2.hysteresis', 'pfloat15');
-            encoder.pushEnum(fieldId + '.alert_3.selection', enums.vb_alert_selection_v1);
-            encoder.pushType(fieldId + '.alert_3.threshold', 'float16');
-            encoder.pushType(fieldId + '.alert_3.hysteresis', 'pfloat15');
-            encoder.pushEnum(fieldId + '.alert_4.selection', enums.vb_alert_selection_v1);
-            encoder.pushType(fieldId + '.alert_4.threshold', 'float16');
-            encoder.pushType(fieldId + '.alert_4.hysteresis', 'pfloat15');
-            encoder.pushEnum(fieldId + '.alert_5.selection', enums.vb_alert_selection_v1);
-            encoder.pushType(fieldId + '.alert_5.threshold', 'float16');
-            encoder.pushType(fieldId + '.alert_5.hysteresis', 'pfloat15');
-            encoder.pushEnum(fieldId + '.alert_6.selection', enums.vb_alert_selection_v1);
-            encoder.pushType(fieldId + '.alert_6.threshold', 'float16');
-            encoder.pushType(fieldId + '.alert_6.hysteresis', 'pfloat15');
-            encoder.pushEnum(fieldId + '.alert_7.selection', enums.vb_alert_selection_v1);
-            encoder.pushType(fieldId + '.alert_7.threshold', 'float16');
-            encoder.pushType(fieldId + '.alert_7.hysteresis', 'pfloat15');
-            encoder.pushContext(fieldId + 'rfu', 'uint6');
-            break;
-        }
-        case 'vb_spectrum_alert-0': {
-            encoder.pushType(fieldId + '.enable_confirmed_alert', 'bool');
-            encoder.pushType(fieldId + '.enable_spectrum_on_alert', 'bool');
-            encoder.pushType(fieldId + '.time_to_transmit_min', 'pfloat15');
-            encoder.pushType(fieldId + '.hold_off_hours', 'uint10');
-            encoder.pushEnum(fieldId + '.alert_0.selection', enums.vb_spectrum_alert_selection_v0);
-            encoder.pushType(fieldId + '.alert_0.threshold', 'pfloat15');
-            encoder.pushType(fieldId + '.alert_0.hysteresis', 'pfloat15');
-            encoder.pushType(fieldId + '.alert_0.f_min', 'pfloat15');
-            encoder.pushType(fieldId + '.alert_0.f_max', 'pfloat15');
-            encoder.pushEnum(fieldId + '.alert_1.selection', enums.vb_spectrum_alert_selection_v0);
-            encoder.pushType(fieldId + '.alert_1.threshold', 'pfloat15');
-            encoder.pushType(fieldId + '.alert_1.hysteresis', 'pfloat15');
-            encoder.pushType(fieldId + '.alert_1.f_min', 'pfloat15');
-            encoder.pushType(fieldId + '.alert_1.f_max', 'pfloat15');
-            encoder.pushEnum(fieldId + '.alert_2.selection', enums.vb_spectrum_alert_selection_v0);
-            encoder.pushType(fieldId + '.alert_2.threshold', 'pfloat15');
-            encoder.pushType(fieldId + '.alert_2.hysteresis', 'pfloat15');
-            encoder.pushType(fieldId + '.alert_2.f_min', 'pfloat15');
-            encoder.pushType(fieldId + '.alert_2.f_max', 'pfloat15');
-            encoder.pushEnum(fieldId + '.alert_3.selection', enums.vb_spectrum_alert_selection_v0);
-            encoder.pushType(fieldId + '.alert_3.threshold', 'pfloat15');
-            encoder.pushType(fieldId + '.alert_3.hysteresis', 'pfloat15');
-            encoder.pushType(fieldId + '.alert_3.f_min', 'pfloat15');
-            encoder.pushType(fieldId + '.alert_3.f_max', 'pfloat15');
-            encoder.pushEnum(fieldId + '.alert_4.selection', enums.vb_spectrum_alert_selection_v0);
-            encoder.pushType(fieldId + '.alert_4.threshold', 'pfloat15');
-            encoder.pushType(fieldId + '.alert_4.hysteresis', 'pfloat15');
-            encoder.pushType(fieldId + '.alert_4.f_min', 'pfloat15');
-            encoder.pushType(fieldId + '.alert_4.f_max', 'pfloat15');
-            break;
-        }
-        case 'vb_asset-0': {
-            encoder.pushType(fieldId + '.rpm_min', 'uint16');
-            encoder.pushType(fieldId + '.rpm_max', 'uint16');
-            break;
-        }
-        case 'sts_calibration-0': {
-            encoder.pushEnum(fieldId + '.command', enums.sts_calibration_command_v0);
-            encoder.pushType(fieldId + '.spl_db_leaking_threshold', 'float16');
-            encoder.pushType(fieldId + '.temperature_difference_threshold_blocked', 'uint8');
-            encoder.pushType(fieldId + '.f_min', 'uint7');
-            encoder.pushType(fieldId + '.f_max', 'uint7');
-            break;
-        }
-        default:
-            throw new Error("Unknown configuration: ".concat(configType, " version: ").concat(configVersion));
     }
 }
-function decodeDownlink(fport, decoder) {
+function decodeDownlink(input) {
+    var decoder = new Decoder(TypeCodec_TypeCodec.getInstance(), input);
     var message_id = decoder.readBits(4);
     var message_version = decoder.readBits(4);
-    switch ((fport << 8) | (message_id << 4) | message_version) {
+    switch ((input.fPort << 8) | (message_id << 4) | message_version) {
         // configuration_update_request FPort: 11 ID: 0 v0
         case 0xb00:
             decoder.setNameAndVersion('configuration_update_request', 0);
             decoder.pullHex('tag', 'uint32');
             decodeConfig('payload', 'device_configuration', decoder);
             break;
+        // schedule_update_request FPort: 11 ID: 2 v0
+        case 0xb20:
+            decoder.setNameAndVersion('schedule_update_request', 0);
+            decoder.pull('slot', 'uint4');
+            decoder.pullEnum('command', enums.schedule_set_command_v0);
+            decoder.pull('timing', 'timing_v0');
+            decoder.pull('triggered_on_button_press', 'bool');
+            decoder.pull('send', 'bool');
+            decoder.pullContext('rfu', 'uint2');
+            decodeConfig('task', 'schedule_settings', decoder);
+            break;
+        // schedule_update_request FPort: 11 ID: 2 v1
+        case 0xb21:
+            decoder.setNameAndVersion('schedule_update_request', 1);
+            decoder.pull('slot', 'uint4');
+            decoder.pullEnum('command', enums.schedule_set_command_v0);
+            decoder.pull('timing', 'timing_v1');
+            decoder.pull('triggered_on_button_press', 'bool');
+            decoder.pull('send', 'bool');
+            decoder.pullContext('rfu', 'uint2');
+            decodeConfig('task', 'schedule_settings', decoder);
+            break;
         default:
-            throw new Error("Unknown message fPort: ".concat(fport, ", id: ").concat(message_id, ", version: ").concat(message_version));
+            throw new Error("Unknown message fPort: ".concat(input.fPort, ", id: ").concat(message_id, ", version: ").concat(message_version));
+    }
+    if (decoder.remainingBits() >= 8) {
+        throw new Error('Payload has not been decoded completely');
     }
     return decoder.getResult(true);
 }
@@ -3137,6 +3934,14 @@ function encodeDownlink(input) {
             encoder.writeBits(0, 4);
             encoder.pushType('magic_value', 'uint16');
             break;
+        case 'transmitter_battery_reset_request-1':
+            result.fPort = 14;
+            encoder.writeBits(3, 4);
+            encoder.writeBits(1, 4);
+            encoder.pushType('magic_value', 'uint16');
+            encoder.pushType('clear_retained_data', 'bool');
+            encoder.pushContext('rfu', 'uint7');
+            break;
         case 'configuration_update_request-0':
             result.fPort = 11;
             encoder.writeBits(0, 4);
@@ -3144,13 +3949,34 @@ function encodeDownlink(input) {
             encoder.pushType('tag', 'uint32');
             encodeConfig(encoder, 'payload', 'device_configuration');
             break;
+        case 'configuration_read_request-0':
+            result.fPort = 11;
+            encoder.writeBits(1, 4);
+            encoder.writeBits(0, 4);
+            encoder.pushType('time_to_transmit_min', 'pfloat15');
+            encoder.pushType('transmitter', 'bool');
+            encoder.pushType('sensor', 'bool');
+            encoder.pushType('schedule', 'bool');
+            break;
         case 'schedule_update_request-0':
             result.fPort = 11;
             encoder.writeBits(2, 4);
             encoder.writeBits(0, 4);
             encoder.pushType('slot', 'uint4');
             encoder.pushEnum('command', enums['schedule_set_command_v0']);
-            encoder.pushType('timing', 'timing');
+            encoder.pushType('timing', 'timing_v0');
+            encoder.pushType('triggered_on_button_press', 'bool');
+            encoder.pushType('send', 'bool');
+            encoder.pushContext('rfu', 'uint2');
+            encodeConfig(encoder, 'task', 'schedule_settings');
+            break;
+        case 'schedule_update_request-1':
+            result.fPort = 11;
+            encoder.writeBits(2, 4);
+            encoder.writeBits(1, 4);
+            encoder.pushType('slot', 'uint4');
+            encoder.pushEnum('command', enums['schedule_set_command_v0']);
+            encoder.pushType('timing', 'timing_v1');
             encoder.pushType('triggered_on_button_press', 'bool');
             encoder.pushType('send', 'bool');
             encoder.pushContext('rfu', 'uint2');
@@ -3191,11 +4017,8 @@ var vb_v4_decodeUplink = function (input) {
 var vb_v4_encodeDownlink = function (input) {
     return genericEncodeDownlink(input, encodeDownlink);
 };
-var vb_v4_decodeDownlink = function (
-// eslint-disable-next-line @typescript-eslint/no-unused-vars
-input) {
-    var result = {};
-    return result;
+var vb_v4_decodeDownlink = function (input) {
+    return genericDecodeDownlink(input, decodeDownlink);
 };
 // ChirpStack v3 interface
 function Decode(fPort, bytes) {
@@ -3269,7 +4092,7 @@ function encodeDownlink(input) {
 }
 
 function decodeDownlink(input) {
-  throw new Error('Not implemented');
+  return driver.default.decodeDownlink(input);
 }
 
 /**
@@ -3299,4 +4122,4 @@ function DecodeHexString(fPort, hex_string) {
   return driver.default.DecodeHexString(fPort, hex_string);
 }
 
-//# sourceMappingURL=vb_v4-plain-201cd1c.js.map
+//# sourceMappingURL=vb_v4-plain-9937c2f.js.map
